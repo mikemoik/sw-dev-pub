@@ -1,5 +1,6 @@
 # gles-frame-profiler — in-app CPU + GPU frame profiling for GLES 3 / EGL apps on Linux.
-# For now: the probe gles_probe, which reports what the driver offers for GPU timing.
+# Tools: gles_probe (what the driver offers for GPU timing, tessellation cost) and
+# terrain_bench (hardware tessellation vs. geometry clipmaps for terrain).
 #
 # Host:    cmake --preset dev && cmake --build --preset dev && ctest --preset dev
 # Target:  source the SDK's environment-setup-* script, then
@@ -23,6 +24,12 @@ set_target_properties(gles_probe PROPERTIES CXX_EXTENSIONS OFF)
 target_compile_options(gles_probe PRIVATE -Wall -Wextra -pedantic)
 target_link_libraries(gles_probe PRIVATE PkgConfig::GFP_GL Threads::Threads)
 
+add_executable(terrain_bench tools/terrain_bench.cpp)
+target_compile_features(terrain_bench PRIVATE cxx_std_17)
+set_target_properties(terrain_bench PROPERTIES CXX_EXTENSIONS OFF)
+target_compile_options(terrain_bench PRIVATE -Wall -Wextra -pedantic)
+target_link_libraries(terrain_bench PRIVATE PkgConfig::GFP_GL Threads::Threads)
+
 if(GFP_BUILD_TESTS)
     enable_testing()
     # The probe runs through on whatever GPU the host's EGL picks (what the driver offers is the
@@ -30,6 +37,10 @@ if(GFP_BUILD_TESTS)
     add_test(NAME gles_probe.default COMMAND gles_probe --no-lists --reps 3 --target-ms 1)
     set_tests_properties(gles_probe.default PROPERTIES SKIP_RETURN_CODE 77
         PASS_REGULAR_EXPRESSION "best GPU timing method")
+    # The benchmark, small: every method, scenario and resolution for a few frames.
+    set(_bench_quick --dem 1024 --view-dist 500 --warmup 1 --frames 5 --tess-k 4,16 --clip-n 32,64)
+    add_test(NAME terrain_bench.default COMMAND terrain_bench ${_bench_quick})
+    set_tests_properties(terrain_bench.default PROPERTIES SKIP_RETURN_CODE 77)
     # The same through Mesa's software rasterizer, if glvnd and Mesa are installed: the TI
     # stack also runs its GLES driver behind a Mesa EGL front end.
     set(_mesa_vendor /usr/share/glvnd/egl_vendor.d/50_mesa.json)
@@ -37,6 +48,9 @@ if(GFP_BUILD_TESTS)
         add_test(NAME gles_probe.mesa_software COMMAND gles_probe --no-lists --reps 3 --target-ms 1 --size 256 --tess-max-level 16)
         set_tests_properties(gles_probe.mesa_software PROPERTIES SKIP_RETURN_CODE 77
             PASS_REGULAR_EXPRESSION "best GPU timing method"
+            ENVIRONMENT "__EGL_VENDOR_LIBRARY_FILENAMES=${_mesa_vendor};LIBGL_ALWAYS_SOFTWARE=1")
+        add_test(NAME terrain_bench.mesa_software COMMAND terrain_bench ${_bench_quick})
+        set_tests_properties(terrain_bench.mesa_software PROPERTIES SKIP_RETURN_CODE 77
             ENVIRONMENT "__EGL_VENDOR_LIBRARY_FILENAMES=${_mesa_vendor};LIBGL_ALWAYS_SOFTWARE=1")
     endif()
 endif()

@@ -1,2 +1,4 @@
-# build output (CMake presets build to build/<preset>/, target builds to build/target/)
+# build output (CMake presets build to build/<preset>/, board builds to build/target/)
 build/
+# board runs of tools/board_run.sh
+results/
