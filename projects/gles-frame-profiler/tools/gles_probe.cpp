@@ -7,6 +7,7 @@
 //   B  GL_EXT_disjoint_timer_query: elapsed + timestamp  (exact, if the driver has it)
 //   C  EGL fence + waiter thread, CPU clock at wake-up   (EGL_KHR_fence_sync)
 //   D  native fence fd + kernel signal timestamp         (EGL_ANDROID_native_fence_sync + sync_file)
+// and, as E, the cost of hardware tessellation against a ready-made mesh with the same triangles.
 // Each method times one pass of n and one of 4n shader iterations alone, and C/D also the
 // pass 4n right after pass n (difference of the two signal times). A method that works gives
 // times close to A and a 4n/n ratio near 4.
@@ -26,6 +27,9 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cmath>
+#include <initializer_list>
+#include <utility>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -95,12 +99,14 @@ struct Options {
     int size = 1024;                 // render target edge in pixels
     int reps = 5;                    // repetitions per measurement (median)
     double targetMs = 3.0;           // calibrate pass n to about this long
+    bool tess = true;                // run E
+    int tessMaxLevel = 64;           // highest tessellation level of E (powers of two up to it)
 };
 
 void usage() {
     std::puts(
         "usage: gles_probe [--platform auto|surfaceless|default] [--size N] [--reps N]\n"
-        "                  [--target-ms T] [--no-lists]");
+        "                  [--target-ms T] [--no-lists] [--no-tess] [--tess-max-level L]");
 }
 
 bool parse(int argc, char** argv, Options& o) {
@@ -112,10 +118,12 @@ bool parse(int argc, char** argv, Options& o) {
         else if (a == "--reps" && hasValue) o.reps = std::atoi(argv[++i]);
         else if (a == "--target-ms" && hasValue) o.targetMs = std::atof(argv[++i]);
         else if (a == "--no-lists") o.lists = false;
+        else if (a == "--no-tess") o.tess = false;
+        else if (a == "--tess-max-level" && hasValue) o.tessMaxLevel = std::atoi(argv[++i]);
         else return false;
     }
     return (o.platform == "auto" || o.platform == "surfaceless" || o.platform == "default") &&
-           o.size >= 16 && o.reps >= 1 && o.targetMs > 0.0;
+           o.size >= 16 && o.reps >= 1 && o.targetMs > 0.0 && o.tessMaxLevel >= 1;
 }
 
 // --- EGL / GL context ----------------------------------------------------------------------
@@ -558,6 +566,327 @@ MethodResult fenced(const Context& c, const EglSync& s, const Workload& w, bool 
     return m;
 }
 
+// --- E: tessellation against a ready-made mesh with the same triangles ----------------------
+//
+// A grid of G x G quad patches, tessellated at level L (inner = outer = L, equal spacing),
+// against an indexed grid of (G*L) x (G*L) cells: both give 2 (G L)^2 triangles over the same
+// area, displaced by the same height texture (vertex texture fetch in the TES or the VS),
+// with depth test and a trivial fragment shader. Timed with glFinish at full size (1920x1080)
+// and at a tiny size (64x36), where almost only the geometry work is left.
+
+// Values of GLES 3.2 / GL_EXT_tessellation_shader / GL_EXT_geometry_shader (same in all three),
+// spelled out so that older gl2ext.h headers in a target sysroot build too.
+constexpr GLenum kPatches = 0x000E;
+constexpr GLenum kPatchVertices = 0x8E72;
+constexpr GLenum kTessControlShader = 0x8E88;
+constexpr GLenum kTessEvaluationShader = 0x8E87;
+constexpr GLenum kMaxTessGenLevel = 0x8E7E;
+constexpr GLenum kMaxPatchVertices = 0x8E7D;
+constexpr GLenum kPrimitivesGenerated = 0x8C87;
+
+constexpr int kPatchGrid = 16;  // G
+
+const char* kPatchVs = R"(
+uniform int u_grid;
+out vec2 v_pos;
+void main() {
+    int p = gl_VertexID / 4;
+    int c = gl_VertexID % 4;
+    ivec2 cell = ivec2(p % u_grid, p / u_grid);
+    ivec2 corner = ivec2(c & 1, c >> 1);
+    v_pos = vec2(cell + corner) / float(u_grid);
+}
+)";
+
+const char* kPatchTcs = R"(
+layout(vertices = 4) out;
+in vec2 v_pos[];
+out vec2 c_pos[];
+uniform float u_level;
+void main() {
+    c_pos[gl_InvocationID] = v_pos[gl_InvocationID];
+    if (gl_InvocationID == 0) {
+        gl_TessLevelInner[0] = u_level;
+        gl_TessLevelInner[1] = u_level;
+        gl_TessLevelOuter[0] = u_level;
+        gl_TessLevelOuter[1] = u_level;
+        gl_TessLevelOuter[2] = u_level;
+        gl_TessLevelOuter[3] = u_level;
+    }
+}
+)";
+
+const char* kPatchTes = R"(
+layout(quads, equal_spacing, ccw) in;
+precision highp float;
+precision highp sampler2D;
+in vec2 c_pos[];
+uniform sampler2D u_height;
+out float e_h;
+void main() {
+    vec2 a = mix(c_pos[0], c_pos[1], gl_TessCoord.x);
+    vec2 b = mix(c_pos[2], c_pos[3], gl_TessCoord.x);
+    vec2 p = mix(a, b, gl_TessCoord.y);
+    float h = textureLod(u_height, p, 0.0).r;
+    e_h = h;
+    gl_Position = vec4(p * 2.0 - 1.0, h * 0.5, 1.0);
+}
+)";
+
+const char* kMeshVs = R"(
+precision highp float;
+precision highp sampler2D;
+uniform int u_cells;
+uniform sampler2D u_height;
+out float e_h;
+void main() {
+    int n = u_cells + 1;
+    vec2 p = vec2(float(gl_VertexID % n), float(gl_VertexID / n)) / float(u_cells);
+    float h = textureLod(u_height, p, 0.0).r;
+    e_h = h;
+    gl_Position = vec4(p * 2.0 - 1.0, h * 0.5, 1.0);
+}
+)";
+
+const char* kTerrainFs = R"(
+precision mediump float;
+in float e_h;
+out vec4 o_color;
+void main() { o_color = vec4(e_h, e_h, e_h, 1.0); }
+)";
+
+GLuint link(const std::string& header, std::initializer_list<std::pair<GLenum, const char*>> stages) {
+    GLuint prog = glCreateProgram();
+    bool ok = true;
+    for (const auto& st : stages) {
+        const std::string source = header + st.second;
+        const GLuint sh = compile(st.first, source.c_str());
+        if (!sh) ok = false;
+        else {
+            glAttachShader(prog, sh);
+            glDeleteShader(sh);
+        }
+    }
+    if (ok) {
+        glLinkProgram(prog);
+        GLint linked = 0;
+        glGetProgramiv(prog, GL_LINK_STATUS, &linked);
+        if (!linked) {
+            char log[2048] = {};
+            glGetProgramInfoLog(prog, sizeof log, nullptr, log);
+            std::printf("GL: program link failed:\n%s\n", log);
+            ok = false;
+        }
+    }
+    if (!ok) {
+        glDeleteProgram(prog);
+        return 0;
+    }
+    return prog;
+}
+
+struct Target {  // colour texture + depth renderbuffer
+    GLuint fbo = 0, color = 0, depth = 0;
+    int width = 0, height = 0;
+    bool init(int w, int h) {
+        width = w;
+        height = h;
+        glGenTextures(1, &color);
+        glBindTexture(GL_TEXTURE_2D, color);
+        glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, w, h);
+        glGenRenderbuffers(1, &depth);
+        glBindRenderbuffer(GL_RENDERBUFFER, depth);
+        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, w, h);
+        glGenFramebuffers(1, &fbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, color, 0);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, depth);
+        return glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+    }
+    void begin() const {
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        glViewport(0, 0, width, height);
+        glClearColor(0.f, 0.f, 0.f, 1.f);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    }
+    void destroy() {
+        glDeleteFramebuffers(1, &fbo);
+        glDeleteRenderbuffers(1, &depth);
+        glDeleteTextures(1, &color);
+    }
+};
+
+GLuint heightTexture(int edge) {
+    std::vector<std::uint8_t> h(std::size_t(edge) * std::size_t(edge));
+    for (int y = 0; y < edge; ++y)
+        for (int x = 0; x < edge; ++x) {
+            const double u = double(x) / edge, v = double(y) / edge;
+            const double z = 0.5 + 0.25 * std::sin(6.0 * u + 1.0) * std::cos(5.0 * v) +
+                             0.15 * std::sin(41.0 * u) * std::sin(37.0 * v) + 0.08 * std::sin(173.0 * (u + v));
+            h[std::size_t(y) * std::size_t(edge) + std::size_t(x)] =
+                std::uint8_t(std::clamp(z, 0.0, 1.0) * 255.0);
+        }
+    GLuint tex = 0;
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_R8, edge, edge);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, edge, edge, GL_RED, GL_UNSIGNED_BYTE, h.data());
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    return tex;
+}
+
+template <class Draw>
+double drawMs(const Target& t, int reps, Draw draw) {
+    std::vector<double> v;
+    for (int r = 0; r < reps; ++r) {
+        glFinish();
+        const std::int64_t t0 = nowNs();
+        t.begin();
+        draw();
+        glFinish();
+        v.push_back(toMs(double(nowNs() - t0)));
+    }
+    return median(v);
+}
+
+struct TessResult {
+    std::string state = "not run";
+    double ratioAtMax = 0;  // tess / mesh at full size, highest level
+    int maxLevel = 0;
+};
+
+TessResult tessellation(const std::set<std::string>& glExt, int reps, int levelCap) {
+    TessResult res;
+    GLint major = 0, minor = 0;
+    glGetIntegerv(GL_MAJOR_VERSION, &major);
+    glGetIntegerv(GL_MINOR_VERSION, &minor);
+    const bool es32 = major > 3 || (major == 3 && minor >= 2);
+    const bool ext = glExt.count("GL_EXT_tessellation_shader") > 0;
+    const bool oes = glExt.count("GL_OES_tessellation_shader") > 0;
+    std::printf("    source: %s\n", es32 ? "GLES 3.2 core" : ext ? "GL_EXT_tessellation_shader"
+                                         : oes ? "GL_OES_tessellation_shader" : "none");
+    if (!es32 && !((ext || oes) && major == 3 && minor >= 1)) {
+        res.state = "missing";
+        return res;
+    }
+    std::string header = "#version 320 es\n";
+    if (!es32) header = std::string("#version 310 es\n#extension ") +
+                        (ext ? "GL_EXT_tessellation_shader" : "GL_OES_tessellation_shader") + " : require\n";
+
+    using PatchParameteri = void (*)(GLenum, GLint);
+    auto patchParameteri = proc<PatchParameteri>("glPatchParameteri");
+    if (!patchParameteri) patchParameteri = proc<PatchParameteri>("glPatchParameteriEXT");
+    if (!patchParameteri) patchParameteri = proc<PatchParameteri>("glPatchParameteriOES");
+    if (!patchParameteri) {
+        res.state = "failed: no glPatchParameteri entry point";
+        return res;
+    }
+    GLint maxLevel = 0, maxPatch = 0;
+    glGetIntegerv(kMaxTessGenLevel, &maxLevel);
+    glGetIntegerv(kMaxPatchVertices, &maxPatch);
+    std::printf("    max tess gen level %d, max patch vertices %d\n", maxLevel, maxPatch);
+    const bool countPrims = es32 || glExt.count("GL_EXT_geometry_shader") || glExt.count("GL_OES_geometry_shader");
+
+    const GLuint tessProg = link(header, {{GL_VERTEX_SHADER, kPatchVs}, {kTessControlShader, kPatchTcs},
+                                          {kTessEvaluationShader, kPatchTes}, {GL_FRAGMENT_SHADER, kTerrainFs}});
+    const GLuint meshProg = link(header, {{GL_VERTEX_SHADER, kMeshVs}, {GL_FRAGMENT_SHADER, kTerrainFs}});
+    Target full, tiny;
+    if (!tessProg || !meshProg || !full.init(1920, 1080) || !tiny.init(64, 36)) {
+        res.state = "failed: shaders or render targets (log above)";
+        glDeleteProgram(tessProg);
+        glDeleteProgram(meshProg);
+        full.destroy();
+        tiny.destroy();
+        return res;
+    }
+    const GLuint height = heightTexture(1024);
+    GLuint vao = 0, ibo = 0, query = 0;
+    glGenVertexArrays(1, &vao);
+    glGenBuffers(1, &ibo);
+    glGenQueries(1, &query);
+    glBindVertexArray(vao);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, height);
+    glEnable(GL_DEPTH_TEST);
+    glUseProgram(tessProg);
+    glUniform1i(glGetUniformLocation(tessProg, "u_grid"), kPatchGrid);
+    glUniform1i(glGetUniformLocation(tessProg, "u_height"), 0);
+    const GLint uLevel = glGetUniformLocation(tessProg, "u_level");
+    glUseProgram(meshProg);
+    glUniform1i(glGetUniformLocation(meshProg, "u_height"), 0);
+    const GLint uCells = glGetUniformLocation(meshProg, "u_cells");
+    patchParameteri(kPatchVertices, 4);
+
+    std::printf("    %dx%d quad patches vs. indexed grid, same triangles; height texture 1024x1024 R8;\n"
+                "    glFinish, CPU clock, median of %d; full = 1920x1080, tiny = 64x36\n",
+                kPatchGrid, kPatchGrid, reps);
+    std::printf("    %5s %10s %10s %10s %9s %10s %10s %9s %10s\n", "level", "triangles", "tess full", "mesh full",
+                "tess/mesh", "tess tiny", "mesh tiny", "tess/mesh", "generated");
+    const int top = std::min(maxLevel, levelCap);
+    for (int level = 1; level <= top; level *= 2) {
+        const int cells = kPatchGrid * level;
+        const long long triangles = 2LL * cells * cells;
+        std::vector<GLuint> idx;
+        idx.reserve(std::size_t(triangles) * 3);
+        const GLuint n = GLuint(cells + 1);
+        for (GLuint y = 0; y < GLuint(cells); ++y)
+            for (GLuint x = 0; x < GLuint(cells); ++x) {
+                const GLuint a = y * n + x, b = a + 1, c = a + n, d = c + 1;
+                idx.insert(idx.end(), {a, b, d, a, d, c});
+            }
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo);
+        glBufferData(GL_ELEMENT_ARRAY_BUFFER, GLsizeiptr(idx.size() * sizeof(GLuint)), idx.data(), GL_STATIC_DRAW);
+
+        auto drawTess = [&] {
+            glUseProgram(tessProg);
+            glUniform1f(uLevel, float(level));
+            glDrawArrays(kPatches, 0, 4 * kPatchGrid * kPatchGrid);
+        };
+        auto drawMesh = [&] {
+            glUseProgram(meshProg);
+            glUniform1i(uCells, cells);
+            glDrawElements(GL_TRIANGLES, GLsizei(idx.size()), GL_UNSIGNED_INT, nullptr);
+        };
+        drawMs(full, 1, drawTess);  // warm-up
+        drawMs(full, 1, drawMesh);
+        const double tf = drawMs(full, reps, drawTess), mf = drawMs(full, reps, drawMesh);
+        const double tt = drawMs(tiny, reps, drawTess), mt = drawMs(tiny, reps, drawMesh);
+
+        GLuint generated = 0;
+        if (countPrims) {
+            tiny.begin();
+            glBeginQuery(kPrimitivesGenerated, query);
+            drawTess();
+            glEndQuery(kPrimitivesGenerated);
+            glGetQueryObjectuiv(query, GL_QUERY_RESULT, &generated);
+        }
+        char gen[24] = "n/a";
+        if (countPrims) std::snprintf(gen, sizeof gen, "%u", generated);
+        std::printf("    %5d %10lld %8.3fms %8.3fms %9.2f %8.3fms %8.3fms %9.2f %10s\n", level, triangles, tf, mf,
+                    mf > 0 ? tf / mf : 0.0, tt, mt, mt > 0 ? tt / mt : 0.0, gen);
+        res.ratioAtMax = mf > 0 ? tf / mf : 0.0;
+        res.maxLevel = level;
+    }
+    glDisable(GL_DEPTH_TEST);
+    glDeleteQueries(1, &query);
+    glDeleteBuffers(1, &ibo);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteTextures(1, &height);
+    glDeleteProgram(tessProg);
+    glDeleteProgram(meshProg);
+    full.destroy();
+    tiny.destroy();
+    const GLenum error = glGetError();
+    char text[64];
+    std::snprintf(text, sizeof text, "failed: GL error 0x%04x", error);
+    res.state = error == GL_NO_ERROR ? "ok" : text;
+    return res;
+}
+
 // --- GPU clock (devfreq) -------------------------------------------------------------------
 
 void printDevfreq() {
@@ -662,11 +991,20 @@ int main(int argc, char** argv) {
     }
     std::printf("    -> %s%s%s\n", dr.state.c_str(), dr.note.empty() ? "" : "; ", dr.note.c_str());
 
+    std::puts("E  tessellation vs. ready-made mesh with the same triangles");
+    TessResult e;
+    if (o.tess) e = tessellation(glExt, o.reps, o.tessMaxLevel);
+    std::printf("    -> %s\n", e.state.c_str());
+
     std::puts("\n== Summary");
     std::printf("    B timer query          %s\n", b.state.c_str());
     std::printf("    C EGL fence + thread   %s\n", cr.state.c_str());
     std::printf("    D native fence + ts    %s\n", dr.state.c_str());
     std::printf("    debug groups (PVRTune) %s\n", glExt.count("GL_KHR_debug") ? "GL_KHR_debug" : "no");
+    if (e.state == "ok")
+        std::printf("    E tessellation         ok, tess/mesh at level %d, full size: %.2f\n", e.maxLevel, e.ratioAtMax);
+    else
+        std::printf("    E tessellation         %s\n", e.state.c_str());
     const char* best = b.state == "ok" ? "B" : dr.state == "ok" ? "D" : cr.state == "ok" ? "C" : "A";
     std::printf("    best GPU timing method on this driver: %s\n", best);
 

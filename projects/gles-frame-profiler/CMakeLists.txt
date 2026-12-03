@@ -34,7 +34,7 @@ if(GFP_BUILD_TESTS)
     # stack also runs its GLES driver behind a Mesa EGL front end.
     set(_mesa_vendor /usr/share/glvnd/egl_vendor.d/50_mesa.json)
     if(EXISTS ${_mesa_vendor})
-        add_test(NAME gles_probe.mesa_software COMMAND gles_probe --no-lists --reps 3 --target-ms 1 --size 256)
+        add_test(NAME gles_probe.mesa_software COMMAND gles_probe --no-lists --reps 3 --target-ms 1 --size 256 --tess-max-level 16)
         set_tests_properties(gles_probe.mesa_software PROPERTIES SKIP_RETURN_CODE 77
             PASS_REGULAR_EXPRESSION "best GPU timing method"
             ENVIRONMENT "__EGL_VENDOR_LIBRARY_FILENAMES=${_mesa_vendor};LIBGL_ALWAYS_SOFTWARE=1")

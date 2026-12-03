@@ -6,7 +6,7 @@ In-app CPU + GPU frame profiling for GLES 3 / EGL applications on Linux. Its job
 
 ## gles_probe
 
-Opens an off-screen GLES 3 context and prints the driver identity, the EGL/GL extensions, the GPU clocks from devfreq, and how well each GPU timing method works. It times a calibrated render pass (clear + full-screen fragment loop) of n and 4n iterations:
+Opens an off-screen GLES 3 context and prints the driver identity, the EGL/GL extensions and the GPU clocks from devfreq. Then it tests how well each GPU timing method works and what hardware tessellation costs. The timing methods time a calibrated render pass (clear + full-screen fragment loop) of n and 4n iterations:
 
 | | Method | Needs |
 |---|---|---|
@@ -15,10 +15,13 @@ Opens an off-screen GLES 3 context and prints the driver identity, the EGL/GL ex
 | C | EGL fence after the pass, a waiter thread stamps the wake-up | `EGL_KHR_fence_sync` |
 | D | native fence fd, kernel signal timestamp (`SYNC_IOC_FILE_INFO`) | `EGL_ANDROID_native_fence_sync` |
 
-A method works if its times match A and the 4n/n ratio is near 4. C and D also time pass 4n right after pass n, as the difference of the two signal times. The summary names the best method. Exit code 0 means the report was written; 77 means no GLES 3 context.
+A method works if its times match A and the 4n/n ratio is near 4. C and D also time pass 4n right after pass n, as the difference of the two signal times. The summary names the best method.
+
+**E: tessellation.** Uses GLES 3.2 core, `GL_EXT_tessellation_shader` or `GL_OES_tessellation_shader`. It draws 16×16 quad patches tessellated at levels 1, 2, 4, … up to 64, against an indexed grid with the same triangle count. Both displace the same height texture and use depth test and a trivial fragment shader. Each is timed with `glFinish` at 1920×1080 and at 64×36, where nearly only the geometry work is left. `generated` is the triangle count that `GL_PRIMITIVES_GENERATED` reports for the tessellated draw. A tess/mesh ratio near 1 means tessellation costs no more than a ready-made mesh; a ratio that grows with the level points to emulation or a geometry bottleneck. Exit code 0 means the report was written; 77 means no GLES 3 context.
 
 ```sh
 gles_probe [--platform auto|surfaceless|default] [--size N] [--reps N] [--target-ms T] [--no-lists]
+           [--no-tess] [--tess-max-level L]
 ```
 
 ## Build
