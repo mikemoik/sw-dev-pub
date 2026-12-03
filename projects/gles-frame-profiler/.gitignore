@@ -1,0 +1,2 @@
+# build output (CMake presets build to build/<preset>/, target builds to build/target/)
+build/
