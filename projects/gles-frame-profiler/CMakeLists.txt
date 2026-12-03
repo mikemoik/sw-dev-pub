@@ -8,7 +8,7 @@
 cmake_minimum_required(VERSION 3.21)
 
 project(gles_frame_profiler
-    VERSION 0.0.1
+    VERSION 0.0.2
     DESCRIPTION "In-app CPU + GPU frame profiling for GLES 3 / EGL on Linux"
     LANGUAGES CXX)
 

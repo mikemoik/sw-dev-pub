@@ -13,7 +13,10 @@ ARG GFP_USER=default
 ARG GFP_UID=1001
 ARG GFP_GID=1001
 USER root
+# APT::Sandbox::User root: apt downloads as root instead of _apt, whose group nogroup (65534) is
+# not mapped under rootless podman with a small subgid range ("setgroups 65534 failed").
 RUN set -e; \
+    echo 'APT::Sandbox::User "root";' >/etc/apt/apt.conf.d/90gfp-sandbox; \
     export DEBIAN_FRONTEND=noninteractive; \
     apt-get update; \
     apt-get install -y --no-install-recommends \
