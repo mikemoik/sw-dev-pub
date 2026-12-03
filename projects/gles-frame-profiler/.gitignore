@@ -2,3 +2,6 @@
 build/
 # board runs of tools/board_run.sh
 results/
+# local board access: config, ssh key + known_hosts
+board.conf
+.board/

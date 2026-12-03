@@ -1,0 +1,32 @@
+# gfp-dev: an Ubuntu 24.04 (noble) image plus what gles-frame-profiler needs to cross-build for the
+# board, reach it over ssh, run the host tests (Mesa llvmpipe) and plot the results.
+# BASE: any Ubuntu 24.04 image, e.g. a team build container that mounts the workspace on
+# /workspace; apt uses the base's sources and proxy. The TI SDK and the PowerVR tools are not in
+# the image: they are installed on the host into the mounted workspace (README.md).
+#
+#   podman build --build-arg BASE=<image> -t gfp-dev -f container/Containerfile container
+ARG BASE=docker.io/library/ubuntu:noble
+FROM $BASE
+# The user the container runs as: the base's, if it has one by this name (then GFP_UID/GFP_GID
+# must be its uid/gid), else created. container/run.sh maps the host user to it.
+ARG GFP_USER=default
+ARG GFP_UID=1001
+ARG GFP_GID=1001
+USER root
+RUN set -e; \
+    export DEBIAN_FRONTEND=noninteractive; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
+        ca-certificates g++ make cmake pkgconf python3 \
+        openssh-client iputils-ping iproute2 \
+        libegl-dev libgles-dev libegl-mesa0 libgl1-mesa-dri \
+        python3-matplotlib; \
+    rm -rf /var/lib/apt/lists/*; \
+    if ! id "$GFP_USER" >/dev/null 2>&1; then \
+        getent group "$GFP_GID" >/dev/null || groupadd -g "$GFP_GID" "$GFP_USER"; \
+        getent passwd "$GFP_UID" | cut -d: -f1 | xargs -r userdel -r 2>/dev/null || true; \
+        useradd -m -u "$GFP_UID" -g "$GFP_GID" -s /bin/bash "$GFP_USER"; \
+    fi; \
+    mkdir -p /workspace; chown "$GFP_UID:$GFP_GID" /workspace
+USER $GFP_USER
+WORKDIR /workspace

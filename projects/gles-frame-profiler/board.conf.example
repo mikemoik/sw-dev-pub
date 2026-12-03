@@ -1,0 +1,15 @@
+# Board access for tools/board_run.sh and tools/board_ssh.sh.
+# Copy to board.conf (git-ignored) and edit; every value can also come from the environment.
+
+# The board's IPv4 address, as the machine running the scripts reaches it (README.md, "Board link").
+BOARD_IP=192.168.50.2
+BOARD_USER=root
+BOARD_SSH_PORT=22
+
+# TI SDK install dir (the one holding linux-devkit/). Empty: the first ~/ti-processor-sdk-linux-*
+# or /workspace/ti/ti-processor-sdk-linux-* found. "native": build for the machine itself (tests).
+SDK_DIR=
+
+# Optional: PVRPerfServer for the board (PowerVR tools, Linux_armv8_64 build); board_run.sh copies
+# it next to the benchmark. Empty: not copied.
+PVR_PERFSERVER=

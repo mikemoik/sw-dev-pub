@@ -6,7 +6,7 @@ CPU + GPU frame profiling for GLES 3 / EGL applications on Linux. Its job is to 
 
 The profiling library follows once the probe has run on the target.
 
-**Owner:** swdevos · **Status:** tools tested on the host (NVIDIA, Mesa llvmpipe), not yet on a board · **Version:** 0.0.1 (C++17) · **License:** MIT (repo root)
+**Owner:** swdevos · **Status:** tools tested on the host (NVIDIA, Mesa llvmpipe) and in the container against a stand-in board, not yet on a real board · **Version:** 0.0.1 (C++17) · **License:** MIT (repo root)
 
 ## gles_probe
 
@@ -63,29 +63,98 @@ Needs CMake ≥ 3.21, a C++17 compiler, pkg-config, and EGL + GLESv2 with header
 cmake --preset dev && cmake --build --preset dev && ctest --preset dev
 ```
 
-## On the board (from Ubuntu 24.04)
+## On the board, from Ubuntu 24.04 with podman
 
-The board is reached over ssh on its Ethernet port. The binaries are cross-built with the board's Yocto SDK, e.g. TI Processor SDK Linux installed under `~/ti-processor-sdk-linux-*`.
+Everything runs in `gfp-dev`, a podman container on top of an Ubuntu 24.04 image (`BASE`; e.g. your team's build container, default plain `ubuntu:noble`). It adds an ssh client, EGL/GLES with Mesa for the host tests, matplotlib, and the build tools if the base lacks them. The TI SDK and the PowerVR tools are installed on the host into the mounted workspace:
+
+```
+~/workspace/                                  /workspace in the container
+├── ti/ti-processor-sdk-linux-j784s4-evm-11_02_01_03/   TI SDK (holds linux-devkit/)
+├── ti/pvr-tools/                             PowerVR tools
+└── gles-frame-profiler/                      this project: board.conf, .board/ (ssh key), results/
+```
+
+### Host steps (once)
+
+1. **The image**, from this project:
+
+   ```sh
+   podman build --build-arg BASE=<ubuntu-24.04-image> -t gfp-dev -f container/Containerfile container
+   ```
+
+   It runs as `GFP_USER` (default `default`, uid/gid 1001; `--build-arg GFP_USER/GFP_UID/GFP_GID`). If the base already has that user, its uid/gid must match. `container/run.sh` maps your host user to it (`GFP_UID`/`GFP_GID` in the environment if not 1001).
+
+2. **TI SDK:** download the Processor SDK Linux installer for the J784S4, version 11.02.01.03 (`ti-processor-sdk-linux-…-Linux-x86-Install.bin`) from TI. Run it and install under `~/workspace/ti/`:
+
+   ```sh
+   chmod +x ti-processor-sdk-linux-*-Install.bin && ./ti-processor-sdk-linux-*-Install.bin
+   ls ~/workspace/ti/ti-processor-sdk-linux-*/linux-devkit/environment-setup-*      # check
+   ```
+
+   The installer writes its install path into the devkit. Don't move the SDK afterwards: `container/run.sh` mounts the workspace at that host path too, so the path stays valid in the container.
+
+3. **PowerVR tools:** download them for Linux from Imagination's developer site and install or unpack them under `~/workspace/ti/pvr-tools/`.
+   - **PVRTune** runs on the host desktop, not in the container.
+   - **PVRPerfServer** runs on the board; use the `Linux_armv8_64` build:
+
+     ```sh
+     find ~/workspace/ti/pvr-tools -path '*Linux_armv8_64*' -name 'PVRPerfServer*'
+     ```
+
+   - Enter that path, as the container sees it (`/workspace/ti/pvr-tools/…`), as `PVR_PERFSERVER` in `board.conf`.
+   - If PVRTune can't connect, the usual cause is a PVRPerfServer that doesn't match the board's GPU driver (`dmesg | grep pvr` on the board).
+
+### Board link
+
+The container uses the host's network (`--network host`), so it reaches the board the way the host does. Pick one setup:
+
+- **Board on a LAN with DHCP:** read its address on the board's serial console (`ip -4 addr show`).
+- **Direct cable, the host hands out the address** (no change on the board). `<nic>` is the host port the cable is in (`ip link`):
+
+  ```sh
+  nmcli connection add type ethernet ifname <nic> con-name board-link ipv4.method shared ipv6.method ignore
+  nmcli connection up board-link            # host 10.42.0.1, board gets 10.42.0.x over DHCP
+  ip neigh show dev <nic>                   # the board's address, once it has booted
+  ```
+
+- **Direct cable, fixed addresses:**
+  - On the host: `nmcli connection add type ethernet ifname <nic> con-name board-link ipv4.method manual ipv4.addresses 192.168.50.1/24 ipv6.method ignore`, then `nmcli connection up board-link`.
+  - On the board's console: `ip addr add 192.168.50.2/24 dev eth0`, which lasts until reboot. To keep it, use the network setup of the board's image.
+
+Then enter the address in `board.conf`:
 
 ```sh
-sudo apt install cmake g++ pkg-config python3-matplotlib
-tools/board_run.sh root@<board-ip>                      # SDK_DIR=<sdk> if not under ~/
+cp board.conf.example board.conf          # set BOARD_IP; BOARD_USER, BOARD_SSH_PORT, SDK_DIR, PVR_PERFSERVER
+container/run.sh bash -c 'cd /workspace/gles-frame-profiler && tools/board_ssh.sh uname -a'
+```
+
+The first ssh creates a key for the board in `.board/` and installs it there. That asks once for the board's password; TI images use root with an empty password, so just press Enter. Every value in `board.conf` can also come from the environment, e.g. `BOARD_IP=10.42.0.37 tools/board_run.sh`.
+
+### Run
+
+```sh
+container/run.sh                          # a shell in gfp-dev; then:
+cd /workspace/gles-frame-profiler
+tools/board_run.sh                        # extra arguments go to terrain_bench
 python3 tools/plot_bench.py results/<date-time>/bench.csv
 ```
 
-`board_run.sh`:
-1. Builds both tools into `build/target/`.
-2. Copies them to `/tmp/gles-frame-profiler/` on the board.
-3. Runs the probe, then the full benchmark (a few minutes); extra arguments go to `terrain_bench`.
+`board_run.sh` does the following:
+1. Cross-builds both tools with the SDK into `build/target/`.
+2. Copies them, plus PVRPerfServer if configured, to `/tmp/gles-frame-profiler/` on the board.
+3. Runs the probe, then the full benchmark (a few minutes).
 4. Fetches into `results/<date-time>/`: `board.txt`, `probe.txt`, `bench.txt`, `bench.csv` and the frame dumps (about 6 MB each).
 
 `plot_bench.py` writes `bench.png`: frame time (and GPU time) against triangles, one panel per path and resolution.
 
-For steady numbers, stop the compositor while measuring if the image runs one (e.g. `systemctl stop weston`).
+For steady numbers, stop the board's compositor while measuring, if it runs one (`tools/board_ssh.sh systemctl stop weston`).
 
-PVRTune on PowerVR: start PVRPerfServer on the board, connect PVRTune from the PC to the board's IP, then run one combination in a loop:
+**PVRTune:**
+1. Start the server on the board, in one terminal: `tools/board_ssh.sh /tmp/gles-frame-profiler/PVRPerfServer*`.
+2. Run one combination in a loop, in a second terminal:
 
-```sh
-ssh root@<board-ip> /tmp/gles-frame-profiler/terrain_bench --methods tess --tess-k 32 \
-    --scenarios drive --res full --loop 60
-```
+   ```sh
+   tools/board_ssh.sh /tmp/gles-frame-profiler/terrain_bench --methods tess --tess-k 32 --scenarios drive --res full --loop 60
+   ```
+
+3. Connect PVRTune on the host desktop to `BOARD_IP`.

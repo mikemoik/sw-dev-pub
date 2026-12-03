@@ -34,7 +34,7 @@ if(GFP_BUILD_TESTS)
     enable_testing()
     # The probe runs through on whatever GPU the host's EGL picks (what the driver offers is the
     # report, not a pass criterion); skipped (exit 77) without a GLES 3 context.
-    add_test(NAME gles_probe.default COMMAND gles_probe --no-lists --reps 3 --target-ms 1)
+    add_test(NAME gles_probe.default COMMAND gles_probe --no-lists --reps 3 --target-ms 1 --size 256 --tess-max-level 16)
     set_tests_properties(gles_probe.default PROPERTIES SKIP_RETURN_CODE 77
         PASS_REGULAR_EXPRESSION "best GPU timing method")
     # The benchmark, small: every method, scenario and resolution for a few frames.
