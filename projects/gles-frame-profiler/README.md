@@ -6,7 +6,7 @@ CPU + GPU frame profiling for GLES 3 / EGL applications on Linux. Its job is to 
 
 The profiling library follows once the probe has run on the target.
 
-**Owner:** swdevos · **Status:** tools tested on the host (NVIDIA, Mesa llvmpipe) and in the container against a stand-in board, not yet on a real board · **Version:** 0.0.3 (C++17) · **License:** MIT (repo root)
+**Owner:** swdevos · **Status:** tools tested on the host (NVIDIA, Mesa llvmpipe) and in the container against a stand-in board, not yet on a real board · **Version:** 0.1.0 (C++17) · **License:** MIT (repo root)
 
 ## gles_probe
 
