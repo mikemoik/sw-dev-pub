@@ -8,7 +8,7 @@
 cmake_minimum_required(VERSION 3.21)
 
 project(gles_frame_profiler
-    VERSION 0.0.2
+    VERSION 0.0.3
     DESCRIPTION "In-app CPU + GPU frame profiling for GLES 3 / EGL on Linux"
     LANGUAGES CXX)
 
@@ -38,7 +38,7 @@ if(GFP_BUILD_TESTS)
     set_tests_properties(gles_probe.default PROPERTIES SKIP_RETURN_CODE 77
         PASS_REGULAR_EXPRESSION "best GPU timing method")
     # The benchmark, small: every method, scenario and resolution for a few frames.
-    set(_bench_quick --dem 1024 --view-dist 500 --warmup 1 --frames 5 --tess-k 4,16 --clip-n 32,64)
+    set(_bench_quick --dem 2048 --view-dist 500 --warmup 1 --frames 5 --error-frames 1 --terrain all --tess-k 4,16 --clip-n 32,64)
     add_test(NAME terrain_bench.default COMMAND terrain_bench ${_bench_quick})
     set_tests_properties(terrain_bench.default PROPERTIES SKIP_RETURN_CODE 77)
     # The same through Mesa's software rasterizer, if glvnd and Mesa are installed: the TI

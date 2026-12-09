@@ -2,7 +2,8 @@
 //
 // Both methods render the same height field (procedural, DEM edge x 1 m, R16F texture with a
 // full mip chain) along the same camera paths, with the same fragment shader, into an
-// off-screen colour + depth target. Each run sweeps one quality parameter per method:
+// off-screen colour + depth target. Several terrains (--terrain), each stressing something
+// else; see makeHeights. Each run sweeps one quality parameter per method:
 //   tess  K: patches of 64 m, edge tessellation level = K * edge length / distance (1..64),
 //            patches beyond the view distance dropped in the TCS; heights from the mip that
 //            matches the triangle size (continuous in position, so shared edges agree).
@@ -12,7 +13,11 @@
 // Frames are rendered one at a time (glFinish before each), timed on the CPU clock: submit time
 // (until glFlush returns) and frame time (until glFinish returns); plus GPU time from
 // GL_EXT_disjoint_timer_query if the driver has it. Triangles per frame from
-// GL_PRIMITIVES_GENERATED. At 64x36 nearly only the geometry work is left.
+// GL_PRIMITIVES_GENERATED. At 80x64 nearly only the geometry work is left.
+// Error (full resolution, --error-frames, not timed): the distance to the surface per pixel
+// against a reference of 1 m triangles everywhere (mip 0), within 95 % of the view distance;
+// relative error mean / p95 over pixels where both see terrain, plus the share of pixels where
+// only one of them does (silhouette).
 //
 // Exit codes: 0 ok, 1 usage error, 2 a run failed, 77 no usable GLES context (ctest: skipped).
 
@@ -30,6 +35,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <map>
 #include <set>
 #include <sstream>
 #include <string>
@@ -98,13 +104,15 @@ struct Options {
     std::string methods = "tess,clip";
     std::string scenarios = "drive,fly";
     std::string resolutions = "full,tiny";
+    std::string terrains = "hills";
     std::vector<int> tessK = {4, 8, 16, 32, 64};
     std::vector<int> clipN = {32, 64, 128, 256};
     int dem = 8192;          // height field edge in samples (1 m each)
-    float viewDist = 2000;   // m
+    float viewDist = 3000;   // m
     float speedKmh = 100;    // drive scenario
     int warmup = 30;
     int frames = 300;
+    int errorFrames = 4;     // frames per run measured against the reference (full resolution)
     std::string csv;
     std::string dumpDir;
     double loopSeconds = 0;  // > 0: render the first method/param/scenario/resolution this long
@@ -113,11 +121,20 @@ struct Options {
 void usage() {
     std::puts(
         "usage: terrain_bench [--methods tess,clip] [--scenarios drive,fly] [--res full,tiny]\n"
+        "                     [--terrain hills,flat,ridges,terraces,fins|all]\n"
         "                     [--tess-k 4,8,16,32,64] [--clip-n 32,64,128,256] [--dem 8192]\n"
-        "                     [--view-dist 2000] [--speed-kmh 100] [--warmup 30] [--frames 300]\n"
-        "                     [--csv FILE] [--dump-dir DIR] [--loop SECONDS]\n"
+        "                     [--view-dist 3000] [--speed-kmh 100] [--warmup 30] [--frames 300]\n"
+        "                     [--error-frames 4] [--csv FILE] [--dump-dir DIR] [--loop SECONDS]\n"
         "                     [--platform auto|surfaceless|default]");
 }
+
+const char* const kTerrains[] = {"hills", "flat", "ridges", "terraces", "fins"};
+
+// Radius of the camera paths around the centre: 1.5 km, smaller if the view would leave the
+// height field (the path wobbles by 60 m, plus 40 m margin).
+double pathRadius(const Options& o) { return std::min(1500.0, 0.5 * o.dem - o.viewDist - 100.0); }
+
+bool listed(const std::string& list, const char* item);
 
 bool parse(int argc, char** argv, Options& o) {
     for (int i = 1; i < argc; ++i) {
@@ -127,6 +144,8 @@ bool parse(int argc, char** argv, Options& o) {
         if (a == "--methods") o.methods = v;
         else if (a == "--scenarios") o.scenarios = v;
         else if (a == "--res") o.resolutions = v;
+        else if (a == "--terrain") o.terrains = v == "all" ? "hills,flat,ridges,terraces,fins" : v;
+        else if (a == "--error-frames") o.errorFrames = std::atoi(v.c_str());
         else if (a == "--tess-k") o.tessK = parseList(v);
         else if (a == "--clip-n") o.clipN = parseList(v);
         else if (a == "--dem") o.dem = std::atoi(v.c_str());
@@ -144,8 +163,16 @@ bool parse(int argc, char** argv, Options& o) {
         if (n < 32 || n % 4) return false;  // the morph band must stay clear of the finer level
     for (int k : o.tessK)
         if (k < 1) return false;
+    std::istringstream in(o.terrains);
+    for (std::string w; std::getline(in, w, ',');)
+        if (std::find(std::begin(kTerrains), std::end(kTerrains), w) == std::end(kTerrains)) return false;
     const bool demOk = o.dem >= 256 && (o.dem & (o.dem - 1)) == 0;
-    return demOk && o.viewDist > 10 && o.frames >= 1 && o.warmup >= 0 && !o.tessK.empty() && !o.clipN.empty();
+    if (demOk && pathRadius(o) < 100) {
+        std::printf("--view-dist %.0f needs --dem %d or more\n", o.viewDist, 2 * int(o.viewDist + 200));
+        return false;
+    }
+    return demOk && o.viewDist > 10 && o.frames >= 1 && o.warmup >= 0 && o.errorFrames >= 0 &&
+           o.errorFrames <= o.frames && !o.tessK.empty() && !o.clipN.empty();
 }
 
 bool listed(const std::string& list, const char* item) {
@@ -216,30 +243,75 @@ float valueNoise(float x, float y) {
 }
 
 // Rolling hills: 11 octaves of value noise, 0..~400 m, features from 1.5 km down to ~1.5 m.
-std::vector<float> makeHeights(int edge) {
+float hills(float x, float y) {
+    float sum = 0, amp = 200, freq = 1.0f / 1500.0f;
+    for (int o = 0; o < 11; ++o) {
+        sum += amp * valueNoise(x * freq + 17.0f * float(o), y * freq);
+        amp *= 0.5f;
+        freq *= 2.0f;
+    }
+    return sum;
+}
+
+float smoothstep(float a, float b, float x) {
+    const float t = std::clamp((x - a) / (b - a), 0.0f, 1.0f);
+    return t * t * (3 - 2 * t);
+}
+
+// The terrains. Both LOD rules look only at the distance, so the triangle count hardly depends
+// on the terrain; the terrain decides the error and the overdraw.
+//   hills     the default (above).
+//   flat      0 m everywhere: no error possible, least overdraw; the lower bound.
+//   ridges    ridged noise, 0..~500 m: sharp crests at every scale, which coarse levels and
+//             low K flatten (silhouette error far away).
+//   terraces  the hills cut into 25 m steps with cliffs a few metres wide: vertical detail that
+//             a distance-based LOD drops first (clip: in the morph bands; tess: mip by distance).
+//   fins      26 radial walls, 80 m high and ~30 m thick, across both camera paths, on flat
+//             hills: high depth complexity. tess draws its patches in a fixed row order (partly
+//             back to front), clip from fine to coarse (front to back).
+float terrainAt(const std::string& terrain, int edge, float x, float y) {
+    if (terrain == "flat") return 0.0f;
+    if (terrain == "ridges") {
+        float sum = 0, amp = 250, freq = 1.0f / 1500.0f;
+        for (int o = 0; o < 10; ++o) {
+            const float r = 1.0f - std::fabs(2.0f * valueNoise(x * freq + 17.0f * float(o), y * freq) - 1.0f);
+            sum += amp * r * r;
+            amp *= 0.5f;
+            freq *= 2.0f;
+        }
+        return sum;
+    }
+    if (terrain == "terraces") {
+        const float t = hills(x, y) / 25.0f, f = std::floor(t);
+        return 25.0f * (f + smoothstep(0.9f, 1.0f, t - f));
+    }
+    if (terrain == "fins") {
+        const float dx = x - 0.5f * float(edge), dy = y - 0.5f * float(edge);
+        const float r = std::sqrt(dx * dx + dy * dy);
+        const float w = 1.0f - std::fabs(std::sin(26.0f * std::atan2(dy, dx)));
+        return 0.25f * hills(x, y) + 80.0f * w * w * w * w * std::min(1.0f, r / 400.0f);
+    }
+    return hills(x, y);
+}
+
+std::vector<float> makeHeights(int edge, const std::string& terrain) {
     std::vector<float> h(std::size_t(edge) * std::size_t(edge));
     const unsigned threads = std::max(1u, std::thread::hardware_concurrency());
     std::vector<std::thread> pool;
     for (unsigned t = 0; t < threads; ++t)
         pool.emplace_back([&, t] {
             for (int y = int(t); y < edge; y += int(threads))
-                for (int x = 0; x < edge; ++x) {
-                    float sum = 0, amp = 200, freq = 1.0f / 1500.0f;
-                    for (int o = 0; o < 11; ++o) {
-                        sum += amp * valueNoise(float(x) * freq + 17.0f * float(o), float(y) * freq);
-                        amp *= 0.5f;
-                        freq *= 2.0f;
-                    }
-                    h[std::size_t(y) * std::size_t(edge) + std::size_t(x)] = sum;
-                }
+                for (int x = 0; x < edge; ++x)
+                    h[std::size_t(y) * std::size_t(edge) + std::size_t(x)] = terrainAt(terrain, edge, float(x), float(y));
         });
     for (std::thread& t : pool) t.join();
     return h;
 }
 
+// As the shaders read it: texel centres at +0.5 m.
 float heightAt(const std::vector<float>& h, int edge, float x, float z) {
-    x = std::clamp(x, 0.0f, float(edge - 1) - 0.001f);
-    z = std::clamp(z, 0.0f, float(edge - 1) - 0.001f);
+    x = std::clamp(x - 0.5f, 0.0f, float(edge - 1) - 0.001f);
+    z = std::clamp(z - 0.5f, 0.0f, float(edge - 1) - 0.001f);
     const int ix = int(x), iz = int(z);
     const float tx = x - float(ix), tz = z - float(iz);
     auto at = [&](int a, int b) { return h[std::size_t(b) * std::size_t(edge) + std::size_t(a)]; };
@@ -348,14 +420,14 @@ struct Camera {
     Mat4 viewProj;
 };
 
-// Both scenarios follow a wavy circle of radius 1.5 km around the centre of the height field.
+// Both scenarios follow a wavy circle around the centre of the height field (pathRadius).
 // drive: 1.5 m above the ground at --speed-kmh, looking 2 degrees down.
 // fly:   300 m above the ground at 100 m/s, looking 20 degrees down.
 Camera cameraAt(const std::string& scenario, double t, const std::vector<float>& h, int edge,
                 const Options& o, float aspect) {
     const bool drive = scenario == "drive";
     const double speed = drive ? o.speedKmh / 3.6 : 100.0;
-    const double radius = 1500.0;
+    const double radius = pathRadius(o);
     auto pos = [&](double tt, double& x, double& z) {
         const double a = speed * tt / radius;
         const double r = radius + 60.0 * std::sin(0.05 * tt);
@@ -389,6 +461,13 @@ uniform float u_viewDist;
 in vec3 v_world;
 out vec4 o_color;
 void main() {
+#ifdef ERROR_PASS
+    // distance in 1/1024 m as 24 bits in RGB; cleared to white = sky
+    if (length(v_world.xz - u_cam.xz) > 0.95 * u_viewDist) discard;
+    uint q = uint(min(length(v_world - u_cam) * 1024.0, 16777214.0));
+    o_color = vec4(float(q & 255u), float((q >> 8u) & 255u), float(q >> 16u), 255.0) / 255.0;
+    return;
+#endif
     vec3 n = normalize(cross(dFdx(v_world), dFdy(v_world)));
     if (n.y < 0.0) n = -n;
     float light = clamp(dot(n, normalize(vec3(0.4, 0.8, 0.3))), 0.0, 1.0);
@@ -603,6 +682,7 @@ struct Scene {
     float viewDist = 0;
     GLuint height = 0;
     GLuint tessProg = 0, clipProg = 0;
+    GLuint tessErrProg = 0, clipErrProg = 0;  // the same with the distance output (ERROR_PASS)
     GLint maxTessLevel = 0;
     GLuint vao = 0;
     // clipmap index buffers, per n: [0] full grid, [1..4] ring with the hole at (n/4 + dx, n/4 + dy)
@@ -612,7 +692,11 @@ struct Scene {
         GLsizei count[5] = {};
     };
     std::vector<ClipBuffers> clip;
+    ClipBuffers refTile;                 // reference: tiles of kRefTile x kRefTile cells of 1 m
+    std::vector<float> tileMin, tileMax;  // height range per reference tile
 };
+
+constexpr int kRefTile = 256;
 
 Scene::ClipBuffers makeClipBuffers(int n) {
     Scene::ClipBuffers b;
@@ -647,12 +731,12 @@ void setCommon(GLuint prog, const Scene& s, const Camera& cam) {
 
 double snapDown(double v, double q) { return std::floor(v / q) * q; }
 
-void drawClip(const Scene& s, const Scene::ClipBuffers& b, const Camera& cam) {
+void drawClip(const Scene& s, GLuint prog, const Scene::ClipBuffers& b, const Camera& cam) {
     const int n = b.n;
     int levels = 1;  // coarsest level's half extent must reach the view distance
     while (0.5 * n * std::ldexp(1.0, levels - 1) < s.viewDist) ++levels;
-    setCommon(s.clipProg, s, cam);
-    const Uniforms u{s.clipProg};
+    setCommon(prog, s, cam);
+    const Uniforms u{prog};
     glUniform1i(u.get("u_n"), n);
     double finerOrigin[2] = {};
     for (int l = 0; l < levels; ++l) {
@@ -679,10 +763,10 @@ void drawClip(const Scene& s, const Scene::ClipBuffers& b, const Camera& cam) {
     }
 }
 
-void drawTess(const Scene& s, int k, const Camera& cam) {
+void drawTess(const Scene& s, GLuint prog, int k, const Camera& cam) {
     const int patches = 2 * int(std::ceil((s.viewDist + kPatchSize) / kPatchSize));
-    setCommon(s.tessProg, s, cam);
-    const Uniforms u{s.tessProg};
+    setCommon(prog, s, cam);
+    const Uniforms u{prog};
     glUniform1f(u.get("u_k"), float(k));
     glUniform1f(u.get("u_maxLevel"), float(s.maxTessLevel));
     glUniform1f(u.get("u_patchSize"), kPatchSize);
@@ -690,6 +774,59 @@ void drawTess(const Scene& s, int k, const Camera& cam) {
     glUniform2f(u.get("u_patchOrigin"), float(snapDown(cam.eye[0], kPatchSize) - 0.5 * patches * kPatchSize),
                 float(snapDown(cam.eye[2], kPatchSize) - 0.5 * patches * kPatchSize));
     glDrawArrays(kPatches, 0, 4 * patches * patches);
+}
+
+void tileRanges(Scene& s, const std::vector<float>& h) {
+    const int tiles = s.dem / kRefTile;
+    s.tileMin.assign(std::size_t(tiles * tiles), 1e30f);
+    s.tileMax.assign(std::size_t(tiles * tiles), -1e30f);
+    for (int y = 0; y < s.dem; ++y)
+        for (int x = 0; x < s.dem; ++x) {
+            const float v = h[std::size_t(y) * std::size_t(s.dem) + std::size_t(x)];
+            // a sample also bounds the tiles whose shared edge it lies next to
+            for (int ty = std::max(0, (y - 1) / kRefTile); ty <= std::min(tiles - 1, (y + 1) / kRefTile); ++ty)
+                for (int tx = std::max(0, (x - 1) / kRefTile); tx <= std::min(tiles - 1, (x + 1) / kRefTile); ++tx) {
+                    const std::size_t i = std::size_t(ty * tiles + tx);
+                    s.tileMin[i] = std::min(s.tileMin[i], v);
+                    s.tileMax[i] = std::max(s.tileMax[i], v);
+                }
+        }
+}
+
+// Reference: 1 m triangles from mip 0 everywhere within the view distance, tiles outside the
+// view frustum skipped.
+void drawReference(const Scene& s, const Camera& cam) {
+    setCommon(s.clipErrProg, s, cam);
+    const Uniforms u{s.clipErrProg};
+    glUniform1i(u.get("u_n"), kRefTile);
+    glUniform1f(u.get("u_cell"), 1.0f);
+    glUniform1f(u.get("u_lod"), 0.0f);
+    glUniform1f(u.get("u_morphStart"), 1e9f);
+    glUniform1f(u.get("u_morphWidth"), 1.0f);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, s.refTile.ibo[0]);
+    const int tiles = s.dem / kRefTile;
+    const float* m = cam.viewProj.m;
+    for (int ty = 0; ty < tiles; ++ty)
+        for (int tx = 0; tx < tiles; ++tx) {
+            const float x0 = float(tx * kRefTile), z0 = float(ty * kRefTile), e = float(kRefTile);
+            const float ox = std::max({x0 - cam.eye[0], cam.eye[0] - x0 - e, 0.0f});
+            const float oz = std::max({z0 - cam.eye[2], cam.eye[2] - z0 - e, 0.0f});
+            if (ox * ox + oz * oz > s.viewDist * s.viewDist) continue;
+            const std::size_t i = std::size_t(ty * tiles + tx);
+            int outside[6] = {};  // corners beyond each clip plane
+            for (int c = 0; c < 8; ++c) {
+                const float p[3] = {x0 + e * float(c & 1), (c & 2) ? s.tileMax[i] : s.tileMin[i], z0 + e * float(c >> 2)};
+                float q[4];
+                for (int r = 0; r < 4; ++r) q[r] = m[r] * p[0] + m[4 + r] * p[1] + m[8 + r] * p[2] + m[12 + r];
+                for (int a = 0; a < 3; ++a) {
+                    outside[2 * a] += q[a] < -q[3];
+                    outside[2 * a + 1] += q[a] > q[3];
+                }
+            }
+            if (std::count(std::begin(outside), std::end(outside), 8)) continue;
+            glUniform2f(u.get("u_origin"), x0, z0);
+            glDrawElements(GL_TRIANGLES, s.refTile.count[0], GL_UNSIGNED_INT, nullptr);
+        }
 }
 
 // --- one run -------------------------------------------------------------------------------
@@ -735,8 +872,8 @@ RunResult run(const Scene& s, const Gpu& g, const Options& o, const std::string&
         if (g.pushGroup) g.pushGroup(kDebugSourceApplication, 1, -1, label.c_str());
         if (g.timer) glBeginQuery(kTimeElapsed, g.qTime);
         if (g.prims) glBeginQuery(kPrimitivesGenerated, g.qPrims);
-        if (tess) drawTess(s, param, cam);
-        else drawClip(s, *clip, cam);
+        if (tess) drawTess(s, s.tessProg, param, cam);
+        else drawClip(s, s.clipProg, *clip, cam);
         if (g.prims) glEndQuery(kPrimitivesGenerated);
         if (g.timer) glEndQuery(kTimeElapsed);
         if (g.popGroup) g.popGroup();
@@ -772,6 +909,63 @@ RunResult run(const Scene& s, const Gpu& g, const Options& o, const std::string&
         r.ok = false;
     }
     return r;
+}
+
+// --- error against the reference -----------------------------------------------------------
+
+int errorFrame(const Options& o, int i) { return o.warmup + (2 * i + 1) * o.frames / (2 * o.errorFrames); }
+
+// Renders with draw() into t and returns the distance per pixel, -1 for sky.
+template <class Draw>
+std::vector<float> distances(const Target& t, Draw draw) {
+    glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
+    glViewport(0, 0, t.width, t.height);
+    glClearColor(1, 1, 1, 1);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    draw();
+    std::vector<std::uint8_t> rgba(std::size_t(t.width) * std::size_t(t.height) * 4);
+    glReadPixels(0, 0, t.width, t.height, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+    std::vector<float> d(rgba.size() / 4);
+    for (std::size_t i = 0; i < d.size(); ++i) {
+        const std::uint32_t q = rgba[4 * i] | std::uint32_t(rgba[4 * i + 1]) << 8 | std::uint32_t(rgba[4 * i + 2]) << 16;
+        d[i] = q == 0xffffffu ? -1.0f : float(q) / 1024.0f;
+    }
+    return d;
+}
+
+struct ErrorStats {
+    bool measured = false;
+    double meanPct = 0, p95Pct = 0, silPct = 0;
+};
+
+ErrorStats measureError(const Scene& s, const Options& o, bool tess, int param, const Scene::ClipBuffers* clip,
+                        const std::string& scenario, const Target& t, const std::vector<float>& heights,
+                        const std::vector<std::vector<float>>& refs) {
+    ErrorStats e;
+    if (refs.empty()) return e;
+    std::vector<double> rel;
+    std::size_t sil = 0, pixels = 0;
+    const float aspect = float(t.width) / float(t.height);
+    for (int i = 0; i < o.errorFrames; ++i) {
+        const Camera cam = cameraAt(scenario, errorFrame(o, i) / 30.0, heights, s.dem, o, aspect);
+        const std::vector<float> d = distances(t, [&] {
+            if (tess) drawTess(s, s.tessErrProg, param, cam);
+            else drawClip(s, s.clipErrProg, *clip, cam);
+        });
+        const std::vector<float>& ref = refs[std::size_t(i)];
+        for (std::size_t p = 0; p < d.size(); ++p) {
+            if ((d[p] < 0) != (ref[p] < 0)) ++sil;
+            else if (ref[p] > 0) rel.push_back(std::fabs(double(d[p]) - ref[p]) / ref[p]);
+        }
+        pixels += d.size();
+    }
+    e.measured = true;
+    double sum = 0;
+    for (double v : rel) sum += v;
+    e.meanPct = rel.empty() ? 0 : 100.0 * sum / double(rel.size());
+    e.p95Pct = 100.0 * percentile(rel, 0.95);
+    e.silPct = 100.0 * double(sil) / double(pixels);
+    return e;
 }
 
 }  // namespace
@@ -828,18 +1022,16 @@ int main(int argc, char** argv) {
     Scene s;
     s.dem = o.dem;
     s.viewDist = o.viewDist;
-    std::printf("height field %dx%d at 1 m ... ", o.dem, o.dem);
-    std::fflush(stdout);
-    const std::int64_t tGen = nowNs();
-    const std::vector<float> heights = makeHeights(o.dem);
-    s.height = heightTexture(heights, o.dem);
-    std::printf("%.1f s\n", toMs(nowNs() - tGen) / 1000.0);
-
     const bool wantTess = listed(o.methods, "tess");
     const bool wantClip = listed(o.methods, "clip");
+    const bool wantError = o.errorFrames > 0 && listed(o.resolutions, "full") && o.loopSeconds <= 0;
     if (wantTess && !tessHeader.empty()) {
         s.tessProg = link(tessHeader, {{GL_VERTEX_SHADER, kTessVs}, {kTessControlShader, kTessTcs},
                                        {kTessEvaluationShader, kTessTes}, {GL_FRAGMENT_SHADER, kFs}});
+        if (wantError)
+            s.tessErrProg = link(tessHeader + "#define ERROR_PASS\n",
+                                 {{GL_VERTEX_SHADER, kTessVs}, {kTessControlShader, kTessTcs},
+                                  {kTessEvaluationShader, kTessTes}, {GL_FRAGMENT_SHADER, kFs}});
         glGetIntegerv(kMaxTessGenLevel, &s.maxTessLevel);
         s.maxTessLevel = std::min(s.maxTessLevel, 64);
         using PatchParameteri = void (*)(GLenum, GLint);
@@ -855,10 +1047,13 @@ int main(int argc, char** argv) {
         for (int n : o.clipN) s.clip.push_back(makeClipBuffers(n));
         if (!s.clipProg) std::puts("clipmap program failed: clip runs skipped");
     }
+    if (wantError) {  // the reference draws with the clipmap programme
+        s.clipErrProg = link(clipHeader + "#define ERROR_PASS\n", {{GL_VERTEX_SHADER, kClipVs}, {GL_FRAGMENT_SHADER, kFs}});
+        s.refTile = makeClipBuffers(kRefTile);
+        if (!s.clipErrProg) std::puts("error programme failed: no error measured");
+    }
     glGenVertexArrays(1, &s.vao);
     glBindVertexArray(s.vao);
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, s.height);
     glEnable(GL_DEPTH_TEST);
     glEnable(GL_CULL_FACE);  // terrain seen from above: counter-clockwise from +y
     glFrontFace(GL_CW);
@@ -870,11 +1065,14 @@ int main(int argc, char** argv) {
         int w, h;
     };
     std::vector<Res> resolutions;
-    if (listed(o.resolutions, "full")) resolutions.push_back({"full", 1920, 1080});
-    if (listed(o.resolutions, "tiny")) resolutions.push_back({"tiny", 64, 36});
+    if (listed(o.resolutions, "full")) resolutions.push_back({"full", 640, 512});
+    if (listed(o.resolutions, "tiny")) resolutions.push_back({"tiny", 80, 64});
     std::vector<std::string> scenarios;
     for (const char* sc : {"drive", "fly"})
         if (listed(o.scenarios, sc)) scenarios.push_back(sc);
+    std::vector<std::string> terrains;
+    for (const char* tr : kTerrains)
+        if (listed(o.terrains, tr)) terrains.push_back(tr);
 
     std::FILE* csv = o.csv.empty() ? nullptr : std::fopen(o.csv.c_str(), "w");
     if (!o.csv.empty() && !csv) {
@@ -882,46 +1080,87 @@ int main(int argc, char** argv) {
         return 1;
     }
     if (csv)
-        std::fprintf(csv, "method,param,scenario,width,height,frames,triangles_median,frame_ms_median,"
-                          "frame_ms_p95,frame_ms_max,cpu_ms_median,gpu_ms_median\n");
-    std::printf("\n%-5s %5s %-6s %-5s %11s %10s %10s %10s %9s %9s\n", "meth", "param", "scen", "res", "triangles",
-                "frame med", "frame p95", "frame max", "cpu med", "gpu med");
+        std::fprintf(csv, "terrain,method,param,scenario,width,height,frames,triangles_median,frame_ms_median,"
+                          "frame_ms_p95,frame_ms_max,cpu_ms_median,gpu_ms_median,err_mean_pct,err_p95_pct,"
+                          "silhouette_pct\n");
+    std::printf("view distance %.0f m, camera path radius %.0f m\n", o.viewDist, pathRadius(o));
 
-    bool allOk = true;
-    for (const Res& res : resolutions) {
-        Target t;
-        if (!t.init(res.w, res.h)) {
-            std::printf("render target %dx%d incomplete\n", res.w, res.h);
-            return 2;
-        }
-        for (const std::string& sc : scenarios)
-            for (const char* method : {"tess", "clip"}) {
-                const bool tess = std::string(method) == "tess";
-                if (!listed(o.methods, method) || (tess ? !s.tessProg : !s.clipProg)) continue;
-                for (int param : tess ? o.tessK : o.clipN) {
-                    std::string dump;
-                    if (!o.dumpDir.empty() && std::string(res.name) == "full")
-                        dump = o.dumpDir + "/" + method + "_" + std::to_string(param) + "_" + sc + ".ppm";
-                    const RunResult r = run(s, g, o, method, param, sc, t, heights, dump);
-                    allOk = allOk && r.ok;
-                    const double tri = percentile(r.triangles, 0.5);
-                    char gpu[32] = "-";
-                    if (!r.gpuMs.empty()) std::snprintf(gpu, sizeof gpu, "%.3f", percentile(r.gpuMs, 0.5));
-                    std::printf("%-5s %5d %-6s %-5s %11.0f %10.3f %10.3f %10.3f %9.3f %9s\n", method, param, sc.c_str(),
-                                res.name, tri, percentile(r.frameMs, 0.5), percentile(r.frameMs, 0.95),
-                                percentile(r.frameMs, 1.0), percentile(r.cpuMs, 0.5), gpu);
-                    std::fflush(stdout);
-                    if (csv)
-                        std::fprintf(csv, "%s,%d,%s,%d,%d,%zu,%.0f,%.4f,%.4f,%.4f,%.4f,%s\n", method, param, sc.c_str(),
-                                     res.w, res.h, r.frameMs.size(), tri, percentile(r.frameMs, 0.5),
-                                     percentile(r.frameMs, 0.95), percentile(r.frameMs, 1.0),
-                                     percentile(r.cpuMs, 0.5), r.gpuMs.empty() ? "" : gpu);
-                    if (o.loopSeconds > 0) goto done;  // --loop: only the first combination
-                }
+    bool allOk = true, stop = false;
+    for (const std::string& terrain : terrains) {
+        std::printf("\nterrain %s: height field %dx%d at 1 m ... ", terrain.c_str(), o.dem, o.dem);
+        std::fflush(stdout);
+        const std::int64_t tGen = nowNs();
+        const std::vector<float> heights = makeHeights(o.dem, terrain);
+        if (s.height) glDeleteTextures(1, &s.height);
+        s.height = heightTexture(heights, o.dem);
+        if (s.clipErrProg) tileRanges(s, heights);
+        std::printf("%.1f s\n", toMs(nowNs() - tGen) / 1000.0);
+        std::printf("%-5s %5s %-6s %-5s %11s %10s %10s %10s %9s %9s %8s %8s %6s\n", "meth", "param", "scen", "res",
+                    "triangles", "frame med", "frame p95", "frame max", "cpu med", "gpu med", "err avg%", "err p95%",
+                    "sil%");
+        for (const Res& res : resolutions) {
+            Target t;
+            if (!t.init(res.w, res.h)) {
+                std::printf("render target %dx%d incomplete\n", res.w, res.h);
+                return 2;
             }
-    done:
-        t.destroy();
-        if (o.loopSeconds > 0) break;
+            const bool full = std::string(res.name) == "full";
+            for (const std::string& sc : scenarios) {
+                glActiveTexture(GL_TEXTURE0);  // creating a render target rebinds unit 0
+                glBindTexture(GL_TEXTURE_2D, s.height);
+                std::vector<std::vector<float>> refs;  // reference distances per error frame
+                if (full && s.clipErrProg)
+                    for (int i = 0; i < o.errorFrames; ++i) {
+                        const Camera cam = cameraAt(sc, errorFrame(o, i) / 30.0, heights, s.dem, o,
+                                                    float(t.width) / float(t.height));
+                        refs.push_back(distances(t, [&] { drawReference(s, cam); }));
+                    }
+                for (const char* method : {"tess", "clip"}) {
+                    const bool tess = std::string(method) == "tess";
+                    if (!listed(o.methods, method) || (tess ? !s.tessProg : !s.clipProg)) continue;
+                    for (int param : tess ? o.tessK : o.clipN) {
+                        std::string dump;
+                        if (!o.dumpDir.empty() && full)
+                            dump = o.dumpDir + "/" + terrain + "_" + method + "_" + std::to_string(param) + "_" + sc + ".ppm";
+                        const RunResult r = run(s, g, o, method, param, sc, t, heights, dump);
+                        allOk = allOk && r.ok;
+                        const Scene::ClipBuffers* clip = nullptr;
+                        for (const auto& b : s.clip)
+                            if (b.n == param) clip = &b;
+                        const ErrorStats e = (tess ? s.tessErrProg : s.clipErrProg)
+                                                 ? measureError(s, o, tess, param, clip, sc, t, heights, refs)
+                                                 : ErrorStats{};
+                        const double tri = percentile(r.triangles, 0.5);
+                        char gpu[32] = "-", err[3][32] = {"-", "-", "-"};
+                        if (!r.gpuMs.empty()) std::snprintf(gpu, sizeof gpu, "%.3f", percentile(r.gpuMs, 0.5));
+                        if (e.measured) {
+                            std::snprintf(err[0], sizeof err[0], "%.3f", e.meanPct);
+                            std::snprintf(err[1], sizeof err[1], "%.3f", e.p95Pct);
+                            std::snprintf(err[2], sizeof err[2], "%.3f", e.silPct);
+                        }
+                        std::printf("%-5s %5d %-6s %-5s %11.0f %10.3f %10.3f %10.3f %9.3f %9s %8s %8s %6s\n", method,
+                                    param, sc.c_str(), res.name, tri, percentile(r.frameMs, 0.5),
+                                    percentile(r.frameMs, 0.95), percentile(r.frameMs, 1.0), percentile(r.cpuMs, 0.5),
+                                    gpu, err[0], err[1], err[2]);
+                        std::fflush(stdout);
+                        if (csv)
+                            std::fprintf(csv, "%s,%s,%d,%s,%d,%d,%zu,%.0f,%.4f,%.4f,%.4f,%.4f,%s,%s,%s,%s\n",
+                                         terrain.c_str(), method, param, sc.c_str(), res.w, res.h, r.frameMs.size(), tri,
+                                         percentile(r.frameMs, 0.5), percentile(r.frameMs, 0.95),
+                                         percentile(r.frameMs, 1.0), percentile(r.cpuMs, 0.5),
+                                         r.gpuMs.empty() ? "" : gpu, e.measured ? err[0] : "", e.measured ? err[1] : "",
+                                         e.measured ? err[2] : "");
+                        if (o.loopSeconds > 0) stop = true;  // --loop: only the first combination
+                        if (stop) break;
+                    }
+                    if (stop) break;
+                }
+                if (stop) break;
+            }
+            t.destroy();
+            if (stop) break;
+        }
+        if (stop) break;
     }
     if (csv) std::fclose(csv);
     destroyContext(c);

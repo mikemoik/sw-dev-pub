@@ -48,7 +48,7 @@ board_ssh 'uname -a; cat /proc/version; ls /sys/class/devfreq 2>/dev/null; pgrep
 echo "== gles_probe"
 board_ssh "$remote/gles_probe" | tee "$out/probe.txt"
 echo "== terrain_bench (several minutes)"
-board_ssh "cd $remote && ./terrain_bench --csv bench.csv --dump-dir . $*" | tee "$out/bench.txt"
+board_ssh "cd $remote && ./terrain_bench --csv bench.csv --dump-dir . --terrain all $*" | tee "$out/bench.txt"
 board_scp "board:$remote/bench.csv" "$out/"
 board_scp "board:$remote/*.ppm" "$out/" 2>/dev/null || true
 echo "results: $out"
