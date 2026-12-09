@@ -103,7 +103,7 @@ struct Options {
     std::string platform = "auto";
     std::string methods = "tess,clip";
     std::string scenarios = "drive,fly";
-    std::string resolutions = "full,tiny";
+    std::string resolutions = "full";
     std::string terrains = "hills";
     std::vector<int> tessK = {4, 8, 16, 32, 64};
     std::vector<int> clipN = {32, 64, 128, 256};
@@ -120,7 +120,7 @@ struct Options {
 
 void usage() {
     std::puts(
-        "usage: terrain_bench [--methods tess,clip] [--scenarios drive,fly] [--res full,tiny]\n"
+        "usage: terrain_bench [--methods tess,clip] [--scenarios drive,fly] [--res full|full,tiny]\n"
         "                     [--terrain hills,flat,ridges,terraces,fins|all]\n"
         "                     [--tess-k 4,8,16,32,64] [--clip-n 32,64,128,256] [--dem 8192]\n"
         "                     [--view-dist 3000] [--speed-kmh 100] [--warmup 30] [--frames 300]\n"
@@ -684,6 +684,7 @@ struct Scene {
     GLuint tessProg = 0, clipProg = 0;
     GLuint tessErrProg = 0, clipErrProg = 0;  // the same with the distance output (ERROR_PASS)
     GLint maxTessLevel = 0;
+    GLenum tessFrontFace = GL_CW;  // GL_CCW if the driver flips the tessellator's winding
     GLuint vao = 0;
     // clipmap index buffers, per n: [0] full grid, [1..4] ring with the hole at (n/4 + dx, n/4 + dy)
     struct ClipBuffers {
@@ -773,7 +774,9 @@ void drawTess(const Scene& s, GLuint prog, int k, const Camera& cam) {
     glUniform1i(u.get("u_patches"), patches);
     glUniform2f(u.get("u_patchOrigin"), float(snapDown(cam.eye[0], kPatchSize) - 0.5 * patches * kPatchSize),
                 float(snapDown(cam.eye[2], kPatchSize) - 0.5 * patches * kPatchSize));
+    glFrontFace(s.tessFrontFace);
     glDrawArrays(kPatches, 0, 4 * patches * patches);
+    glFrontFace(GL_CW);
 }
 
 void tileRanges(Scene& s, const std::vector<float>& h) {
@@ -909,6 +912,62 @@ RunResult run(const Scene& s, const Gpu& g, const Options& o, const std::string&
         r.ok = false;
     }
     return r;
+}
+
+// --- self-check: does a method show any terrain? -------------------------------------------
+
+// One fly frame (300 m up, looking 20 degrees down: terrain in most of the picture), drawn
+// three times: culling back faces as in the runs, culling the other side, no culling. Counts
+// the pixels that are not the black clear colour. Clearly more terrain with the other side
+// culled means the driver flips the winding: tess then draws with glFrontFace(GL_CCW).
+void checkMethod(Scene& s, const Gpu& g, const Options& o, bool tess, const std::vector<float>& heights) {
+    Target t;
+    if (!t.init(640, 512)) return;
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, s.height);
+    const Camera cam = cameraAt("fly", 0.0, heights, s.dem, o, 640.0f / 512.0f);
+    const int param = tess ? o.tessK.front() : o.clipN.front();
+    double pct[3] = {};  // as in the runs, other side culled, no culling
+    GLuint tris = 0;
+    std::vector<std::uint8_t> rgba(std::size_t(t.width) * std::size_t(t.height) * 4);
+    for (int pass = 0; pass < 3; ++pass) {
+        if (pass == 2) glDisable(GL_CULL_FACE);
+        if (tess) s.tessFrontFace = pass == 1 ? GL_CCW : GL_CW;
+        glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
+        glViewport(0, 0, t.width, t.height);
+        glClearColor(0, 0, 0, 1);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        if (g.prims && pass == 0) glBeginQuery(kPrimitivesGenerated, g.qPrims);
+        if (!tess && pass == 1) glFrontFace(GL_CCW);
+        if (tess) drawTess(s, s.tessProg, param, cam);
+        else drawClip(s, s.clipProg, s.clip.front(), cam);
+        glFrontFace(GL_CW);
+        if (g.prims && pass == 0) glEndQuery(kPrimitivesGenerated);
+        glReadPixels(0, 0, t.width, t.height, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+        if (g.prims && pass == 0) glGetQueryObjectuiv(g.qPrims, GL_QUERY_RESULT, &tris);
+        long n = 0;
+        for (std::size_t i = 0; i < rgba.size(); i += 4) n += (rgba[i] | rgba[i + 1] | rgba[i + 2]) != 0;
+        pct[pass] = 100.0 * double(n) / (double(t.width) * double(t.height));
+    }
+    glEnable(GL_CULL_FACE);
+    if (tess) s.tessFrontFace = GL_CW;
+    t.destroy();
+    std::printf("check %s %d: terrain on %.1f %% of the pixels (other side culled %.1f %%, no culling %.1f %%), "
+                "%u triangles, GL error 0x%04x\n",
+                tess ? "tess" : "clip", param, pct[0], pct[1], pct[2], tris, unsigned(glGetError()));
+    if (pct[2] == 0) {
+        std::printf("  -> no terrain at all: %s runs are invalid (%s)\n", tess ? "tess" : "clip",
+                    !g.prims   ? "triangle count unknown"
+                    : tris == 0 ? "nothing generated: patches dropped or tessellation levels 0"
+                                : "triangles generated but none on screen: positions or heights wrong");
+    } else if (pct[1] > 2 * pct[0]) {
+        if (tess) {
+            s.tessFrontFace = GL_CCW;
+            std::puts("  -> the driver flips the winding of tessellated triangles: tess draws with glFrontFace(GL_CCW)");
+        } else {
+            std::puts("  -> clip triangles come out with the opposite winding: driver problem, clip runs are invalid");
+        }
+    }
 }
 
 // --- error against the reference -----------------------------------------------------------
@@ -1095,6 +1154,10 @@ int main(int argc, char** argv) {
         s.height = heightTexture(heights, o.dem);
         if (s.clipErrProg) tileRanges(s, heights);
         std::printf("%.1f s\n", toMs(nowNs() - tGen) / 1000.0);
+        if (&terrain == &terrains.front()) {
+            if (s.tessProg) checkMethod(s, g, o, true, heights);
+            if (s.clipProg) checkMethod(s, g, o, false, heights);
+        }
         std::printf("%-5s %5s %-6s %-5s %11s %10s %10s %10s %9s %9s %8s %8s %6s\n", "meth", "param", "scen", "res",
                     "triangles", "frame med", "frame p95", "frame max", "cpu med", "gpu med", "err avg%", "err p95%",
                     "sil%");

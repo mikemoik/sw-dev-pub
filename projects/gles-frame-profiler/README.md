@@ -32,7 +32,7 @@ Exit code 0 means the report was written; 77 means no GLES 3 context.
 
 ## terrain_bench
 
-Renders the same procedural height field with both methods, off-screen at 640×512 and 80×64, with the same fragment shader. The height field is 8192² at 1 m, stored as an R16F texture with a full mip chain.
+Renders the same procedural height field with both methods, off-screen at 640×512 (`--res full,tiny` adds 80×64, where nearly only the geometry work is left), with the same fragment shader. The height field is 8192² at 1 m, stored as an R16F texture with a full mip chain.
 
 - **`tess K`:** patches of 64 m. Edge level = K × edge length / distance (1–64). Patches beyond the view distance are dropped.
 - **`clip n`:** n × n cells per level, finest cell 1 m, levels doubling until they reach the view distance. Vertices blend into the coarser level towards each ring's outer edge, so there are no cracks.
@@ -44,6 +44,8 @@ Renders the same procedural height field with both methods, off-screen at 640×5
   - `terraces`: the hills in 25 m steps with cliffs a few metres wide, the detail a distance-based LOD drops first.
   - `fins`: 26 radial walls, 80 m high, across both paths. High depth complexity: `tess` draws its patches in a fixed row order (partly back to front), `clip` from fine to coarse (front to back). In `fly`, no setting keeps the far fins.
 
+First a check per method: one `fly` frame drawn with the usual face culling, with the other side culled, and without culling, and the share of pixels showing terrain for each. If the driver flips the winding of tessellated triangles, tess switches to `glFrontFace(GL_CCW)`. No terrain at all marks that method's runs as invalid.
+
 Each frame is rendered on its own (`glFinish` before it). The CSV and the table give:
 - triangles per frame (`GL_PRIMITIVES_GENERATED`)
 - frame time (until `glFinish` returns): median, p95 and max
@@ -54,7 +56,7 @@ Each frame is rendered on its own (`glFinish` before it). The CSV and the table 
 Compare the methods at equal triangle count. Equal triangles don't mean equal quality: compare the error, and the frames that `--dump-dir` writes (PPM, one per terrain/method/parameter/path). Texture streaming for terrain larger than GPU memory is not modelled: both methods read the same texture.
 
 ```sh
-terrain_bench [--methods tess,clip] [--scenarios drive,fly] [--res full,tiny]
+terrain_bench [--methods tess,clip] [--scenarios drive,fly] [--res full|full,tiny]
               [--terrain hills,flat,ridges,terraces,fins|all]
               [--tess-k 4,8,16,32,64] [--clip-n 32,64,128,256] [--dem 8192] [--view-dist 3000]
               [--speed-kmh 100] [--warmup 30] [--frames 300] [--error-frames 4] [--csv FILE]
