@@ -1248,7 +1248,7 @@ ErrorStats measureError(const Scene& s, const Options& o, bool tess, int param, 
 
 // --- self-check: does streaming give the clip picture? ------------------------------------
 
-// Streams along a path for 3 s (frame by frame, so the partial updates run), then draws the
+// Streams along each --scenarios path for 3 s (frame by frame, so the partial updates run), then draws the
 // last frame with stream and with clip and compares the distance per pixel. They agree up to
 // filtering precision (exactly on Mesa llvmpipe; about 1 % of the pixels by > 0.5 % on NVIDIA,
 // where clip's trilinear blend is quantized and grazing views magnify it). A texel off in a
@@ -1260,6 +1260,7 @@ bool checkStream(const Scene& s, const Options& o, bool pbo, const std::vector<f
     Stream st = makeStream(clip.n, s.viewDist, pbo);
     bool ok = true;
     for (const char* scenario : {"drive", "fly"}) {
+        if (!listed(o.scenarios, scenario)) continue;
         Camera cam;
         std::size_t bytes = 0;
         for (int f = 0; f <= 90; ++f) {
