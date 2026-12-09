@@ -10,6 +10,11 @@
 //   clip  n: n x n cells per level, finest cell 1 m, levels doubling until they cover the view
 //            distance; level 0 a full grid, the others rings around the finer level; vertices
 //            morph to the coarser level towards the ring's outer edge (no cracks).
+//   stream n: clip n, but each level reads its heights from a small texture of its own that
+//            follows the camera (toroidal, GL_REPEAT): per frame only the texels that came into
+//            a level's window are uploaded from the CPU copy of the mip chain, through a pixel
+//            unpack buffer (PBO) or straight from client memory (--upload). Same picture as clip;
+//            the difference is the streaming cost (CPU time and bytes per frame, GPU time).
 // Frames are rendered one at a time (glFinish before each), timed on the CPU clock: submit time
 // (until glFlush returns) and frame time (until glFinish returns); plus GPU time from
 // GL_EXT_disjoint_timer_query if the driver has it. Triangles per frame from
@@ -29,6 +34,7 @@
 #include <time.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -101,7 +107,8 @@ F proc(const char* name) {
 
 struct Options {
     std::string platform = "auto";
-    std::string methods = "tess,clip";
+    std::string methods = "tess,clip,stream";
+    std::string upload = "pbo";  // stream: pbo, direct or both
     std::string scenarios = "drive,fly";
     std::string resolutions = "full";
     std::string terrains = "hills";
@@ -120,7 +127,8 @@ struct Options {
 
 void usage() {
     std::puts(
-        "usage: terrain_bench [--methods tess,clip] [--scenarios drive,fly] [--res full|full,tiny]\n"
+        "usage: terrain_bench [--methods tess,clip,stream] [--upload pbo|direct|pbo,direct]\n"
+        "                     [--scenarios drive,fly] [--res full|full,tiny]\n"
         "                     [--terrain hills,flat,ridges,terraces,fins|all]\n"
         "                     [--tess-k 4,8,16,32,64] [--clip-n 32,64,128,256] [--dem 8192]\n"
         "                     [--view-dist 3000] [--speed-kmh 100] [--warmup 30] [--frames 300]\n"
@@ -142,6 +150,7 @@ bool parse(int argc, char** argv, Options& o) {
         if (i + 1 >= argc) return false;
         const std::string v = argv[++i];
         if (a == "--methods") o.methods = v;
+        else if (a == "--upload") o.upload = v;
         else if (a == "--scenarios") o.scenarios = v;
         else if (a == "--res") o.resolutions = v;
         else if (a == "--terrain") o.terrains = v == "all" ? "hills,flat,ridges,terraces,fins" : v;
@@ -163,6 +172,9 @@ bool parse(int argc, char** argv, Options& o) {
         if (n < 32 || n % 4) return false;  // the morph band must stay clear of the finer level
     for (int k : o.tessK)
         if (k < 1) return false;
+    std::istringstream up(o.upload);
+    for (std::string w; std::getline(up, w, ',');)
+        if (w != "pbo" && w != "direct") return false;
     std::istringstream in(o.terrains);
     for (std::string w; std::getline(in, w, ',');)
         if (std::find(std::begin(kTerrains), std::end(kTerrains), w) == std::end(kTerrains)) return false;
@@ -333,7 +345,9 @@ std::uint16_t toHalf(float f) {
 
 // R16F texture with every mip level (box filter on the CPU: R16F mip generation by the driver
 // needs a colour-renderable R16F, which GLES 3.0/3.1 does not promise).
-GLuint heightTexture(const std::vector<float>& base, int edge) {
+// keep: if set, receives the R16F data of every mip level (the source for streaming).
+GLuint heightTexture(const std::vector<float>& base, int edge, std::vector<std::vector<std::uint16_t>>* keep) {
+    if (keep) keep->clear();
     int levels = 1;
     while ((edge >> (levels - 1)) > 1) ++levels;
     GLuint tex = 0;
@@ -348,6 +362,7 @@ GLuint heightTexture(const std::vector<float>& base, int edge) {
         half.resize(cur.size());
         std::transform(cur.begin(), cur.end(), half.begin(), toHalf);
         glTexSubImage2D(GL_TEXTURE_2D, l, 0, 0, e, e, GL_RED, GL_HALF_FLOAT, half.data());
+        if (keep) keep->push_back(half);
         if (e == 1) break;
         const int n = e / 2;
         next.assign(std::size_t(n) * std::size_t(n), 0.0f);
@@ -480,6 +495,8 @@ void main() {
 // Clipmap level: grid vertex (i, j) of (n+1)^2, cell size u_cell, mip u_lod. Towards the outer
 // edge (Chebyshev distance from the camera) odd vertices slide onto their even neighbour and the
 // height blends to the next mip, so the outer edge matches the coarser level exactly.
+// STREAM: the same heights from layers u_lod and u_lod + 1 of the streamed texture array (level
+// l's texel x at x mod u_tex), blended as trilinear filtering blends the two mips.
 const char* kClipVs = R"(
 precision highp float;
 precision highp sampler2D;
@@ -493,6 +510,13 @@ uniform int u_n;
 uniform float u_morphStart;
 uniform float u_morphWidth;
 uniform float u_worldSize;
+#ifdef STREAM
+uniform highp sampler2DArray u_levels;
+uniform float u_tex;
+float levelHeight(vec2 xz, float layer, float cell) {
+    return textureLod(u_levels, vec3(xz / (cell * u_tex), layer), 0.0).r;
+}
+#endif
 out vec3 v_world;
 void main() {
     int n1 = u_n + 1;
@@ -501,7 +525,11 @@ void main() {
     vec2 d = abs(xz - u_cam.xz);
     float alpha = clamp((max(d.x, d.y) - u_morphStart) / u_morphWidth, 0.0, 1.0);
     xz -= fract(g * 0.5) * 2.0 * u_cell * alpha;
+#ifdef STREAM
+    float h = mix(levelHeight(xz, u_lod, u_cell), levelHeight(xz, u_lod + 1.0, 2.0 * u_cell), alpha);
+#else
     float h = textureLod(u_height, xz / u_worldSize, u_lod + alpha).r;
+#endif
     v_world = vec3(xz.x, h, xz.y);
     gl_Position = u_viewProj * vec4(v_world, 1.0);
 }
@@ -682,7 +710,9 @@ struct Scene {
     float viewDist = 0;
     GLuint height = 0;
     GLuint tessProg = 0, clipProg = 0;
-    GLuint tessErrProg = 0, clipErrProg = 0;  // the same with the distance output (ERROR_PASS)
+    GLuint streamProg = 0;
+    GLuint tessErrProg = 0, clipErrProg = 0, streamErrProg = 0;  // with the distance output (ERROR_PASS)
+    std::vector<std::vector<std::uint16_t>> mips;  // R16F mip chain on the CPU: the streaming source
     GLint maxTessLevel = 0;
     GLenum tessFrontFace = GL_CW;  // GL_CCW if the driver flips the tessellator's winding
     GLuint vao = 0;
@@ -732,18 +762,190 @@ void setCommon(GLuint prog, const Scene& s, const Camera& cam) {
 
 double snapDown(double v, double q) { return std::floor(v / q) * q; }
 
-void drawClip(const Scene& s, GLuint prog, const Scene::ClipBuffers& b, const Camera& cam) {
+// Levels of an n x n clipmap: the coarsest level's half extent must reach the view distance.
+int clipLevels(int n, float viewDist) {
+    int levels = 1;
+    while (0.5 * n * std::ldexp(1.0, levels - 1) < viewDist) ++levels;
+    return levels;
+}
+
+// Grid origin (world, m) of level l: snapped to twice the cell, so that the finer level sits
+// n/4 or n/4 + 1 cells in and a ring needs one of four index buffers.
+void clipOrigin(const Camera& cam, int l, int n, double origin[2]) {
+    const double cell = std::ldexp(1.0, l);
+    for (int a = 0; a < 2; ++a) origin[a] = snapDown(cam.eye[a * 2], 2 * cell) - 0.5 * n * cell;
+}
+
+// --- streamed clipmap ----------------------------------------------------------------------
+
+// Each level l keeps its heights in a layer of its own, T x T texels (T = n + 4) of 2^l m:
+// texel x of level l (in units of its cell, from the world origin) lives at x mod T, so
+// GL_REPEAT does the toroidal addressing. Layer `levels` serves the coarsest level's morph.
+// The window of a layer starts 2 texels before its level's grid origin: the grid's n + 1
+// vertices plus the bilinear neighbours fit, and so does the finer level's morph target.
+// When the window moves, only the columns and rows that came in are uploaded (two strips,
+// split where they wrap), from the CPU mip chain (Scene::mips, edge-clamped like the texture).
+// A real app would read them from disk or decompress them; that cost is not modelled.
+struct Stream {
+    int n = 0, size = 0, layers = 0;
+    bool pbo = true;                         // upload through a pixel unpack buffer, else from client memory
+    GLuint tex = 0;
+    GLuint pbos[3] = {};                     // ring, orphaned on map
+    int ring = 0;
+    std::vector<std::array<long, 2>> window;  // first texel per layer, x and z, in the level's texels
+    bool resident = false;
+    std::vector<std::uint16_t> staging;       // direct uploads
+};
+
+struct StreamFrame {  // one update
+    std::size_t bytes = 0;
+    int uploads = 0;  // glTexSubImage3D calls
+    bool ok = true;
+};
+
+Stream makeStream(int n, float viewDist, bool pbo) {
+    Stream st;
+    st.n = n;
+    st.size = n + 4;
+    st.layers = clipLevels(n, viewDist) + 1;
+    st.pbo = pbo;
+    st.window.assign(std::size_t(st.layers), {0, 0});
+    glGenTextures(1, &st.tex);
+    glBindTexture(GL_TEXTURE_2D_ARRAY, st.tex);
+    glTexStorage3D(GL_TEXTURE_2D_ARRAY, 1, GL_R16F, st.size, st.size, st.layers);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_S, GL_REPEAT);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, GL_REPEAT);
+    glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
+    if (pbo) {
+        const GLsizeiptr bytes = GLsizeiptr(st.size) * st.size * st.layers * 2;  // a full reload
+        glGenBuffers(3, st.pbos);
+        for (GLuint b : st.pbos) {
+            glBindBuffer(GL_PIXEL_UNPACK_BUFFER, b);
+            glBufferData(GL_PIXEL_UNPACK_BUFFER, bytes, nullptr, GL_STREAM_DRAW);
+        }
+        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+    }
+    return st;
+}
+
+void destroyStream(Stream& st) {
+    if (st.pbo) glDeleteBuffers(3, st.pbos);
+    glDeleteTextures(1, &st.tex);
+    st = Stream{};
+}
+
+// Brings every layer's window to the camera: uploads what came in since the last call (all
+// of it on the first call or after a jump of a window or more).
+StreamFrame updateStream(Stream& st, const Scene& s, const Camera& cam) {
+    struct Piece {
+        int layer;
+        long x, z;   // first texel, in the level's texels
+        int w, h;
+        int tx, tz;  // where it goes in the layer
+        std::size_t offset;
+    };
+    const long T = st.size;
+    std::vector<Piece> pieces;
+    std::size_t bytes = 0;
+    auto add = [&](int layer, long x, long z, long w, long h) {  // split where it wraps
+        if (w <= 0 || h <= 0) return;
+        const long x0 = ((x % T) + T) % T, z0 = ((z % T) + T) % T;
+        for (long dz = 0; dz < h;) {
+            const long ph = std::min(h - dz, T - (z0 + dz) % T);
+            for (long dx = 0; dx < w;) {
+                const long pw = std::min(w - dx, T - (x0 + dx) % T);
+                pieces.push_back({layer, x + dx, z + dz, int(pw), int(ph), int((x0 + dx) % T), int((z0 + dz) % T), bytes});
+                bytes += std::size_t(pw * ph) * 2;
+                dx += pw;
+            }
+            dz += ph;
+        }
+    };
+    for (int l = 0; l < st.layers; ++l) {
+        double origin[2];
+        clipOrigin(cam, l, st.n, origin);
+        const double cell = std::ldexp(1.0, l);
+        const long wx = std::lround(origin[0] / cell) - 2, wz = std::lround(origin[1] / cell) - 2;
+        std::array<long, 2>& w = st.window[std::size_t(l)];
+        if (!st.resident || std::labs(wx - w[0]) >= T || std::labs(wz - w[1]) >= T) {
+            add(l, wx, wz, T, T);
+        } else {
+            if (wx != w[0])  // new columns, full height
+                add(l, wx > w[0] ? w[0] + T : wx, wz, std::labs(wx - w[0]), T);
+            if (wz != w[1])  // new rows, without the columns above
+                add(l, std::max(wx, w[0]), wz > w[1] ? w[1] + T : wz, T - std::labs(wx - w[0]), std::labs(wz - w[1]));
+        }
+        w = {wx, wz};
+    }
+    st.resident = true;
+    StreamFrame f;
+    f.bytes = bytes;
+    f.uploads = int(pieces.size());
+    if (pieces.empty()) return f;
+
+    std::uint16_t* dst = nullptr;
+    if (st.pbo) {
+        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, st.pbos[st.ring]);
+        st.ring = (st.ring + 1) % 3;
+        dst = static_cast<std::uint16_t*>(
+            glMapBufferRange(GL_PIXEL_UNPACK_BUFFER, 0, GLsizeiptr(bytes), GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT));
+        if (!dst) {
+            glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+            f.ok = false;
+            return f;
+        }
+    } else {
+        st.staging.resize(bytes / 2);
+        dst = st.staging.data();
+    }
+    for (const Piece& p : pieces) {  // copy from the mip, clamped at the edge like the texture
+        const std::vector<std::uint16_t>& mip = s.mips[std::min(std::size_t(p.layer), s.mips.size() - 1)];
+        const long e = std::max(1, s.dem >> p.layer);
+        std::uint16_t* out = dst + p.offset / 2;
+        for (int r = 0; r < p.h; ++r) {
+            const std::uint16_t* row = mip.data() + std::size_t(std::clamp(p.z + r, 0L, e - 1)) * std::size_t(e);
+            if (p.x >= 0 && p.x + p.w <= e) {
+                std::memcpy(out, row + p.x, std::size_t(p.w) * 2);
+            } else {
+                for (int c = 0; c < p.w; ++c) out[c] = row[std::clamp(p.x + c, 0L, e - 1)];
+            }
+            out += p.w;
+        }
+    }
+    if (st.pbo && !glUnmapBuffer(GL_PIXEL_UNPACK_BUFFER)) f.ok = false;
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 2);
+    glBindTexture(GL_TEXTURE_2D_ARRAY, st.tex);
+    for (const Piece& p : pieces) {
+        const void* src = st.pbo ? reinterpret_cast<const void*>(p.offset) : static_cast<const void*>(dst + p.offset / 2);
+        glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, p.tx, p.tz, p.layer, p.w, p.h, 1, GL_RED, GL_HALF_FLOAT, src);
+    }
+    glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
+    if (st.pbo) glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+    return f;
+}
+
+// stream: if set, the heights come from its texture array (program built with STREAM).
+void drawClip(const Scene& s, GLuint prog, const Scene::ClipBuffers& b, const Camera& cam,
+              const Stream* stream = nullptr) {
     const int n = b.n;
-    int levels = 1;  // coarsest level's half extent must reach the view distance
-    while (0.5 * n * std::ldexp(1.0, levels - 1) < s.viewDist) ++levels;
+    const int levels = clipLevels(n, s.viewDist);
     setCommon(prog, s, cam);
     const Uniforms u{prog};
     glUniform1i(u.get("u_n"), n);
+    if (stream) {
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D_ARRAY, stream->tex);
+        glActiveTexture(GL_TEXTURE0);
+        glUniform1i(u.get("u_levels"), 1);
+        glUniform1f(u.get("u_tex"), float(stream->size));
+    }
     double finerOrigin[2] = {};
     for (int l = 0; l < levels; ++l) {
         const double cell = std::ldexp(1.0, l);
         double origin[2];
-        for (int a = 0; a < 2; ++a) origin[a] = snapDown(cam.eye[a * 2], 2 * cell) - 0.5 * n * cell;
+        clipOrigin(cam, l, n, origin);
         int variant = 0;
         if (l > 0) {
             const int dx = int(std::lround((finerOrigin[0] - origin[0]) / cell)) - n / 4;
@@ -836,6 +1038,7 @@ void drawReference(const Scene& s, const Camera& cam) {
 
 struct RunResult {
     std::vector<double> frameMs, cpuMs, gpuMs, triangles;
+    std::vector<double> updMs, updKb;  // stream: CPU time of the update, kB uploaded
     bool ok = true;
 };
 
@@ -847,15 +1050,16 @@ struct Gpu {
     GLuint qTime = 0, qPrims = 0;
 };
 
+// stream: set for the stream method (its state carries over between frames).
 RunResult run(const Scene& s, const Gpu& g, const Options& o, const std::string& method, int param,
               const std::string& scenario, const Target& t, const std::vector<float>& heights,
-              const std::string& dumpPath) {
+              const std::string& dumpPath, Stream* stream) {
     RunResult r;
     const bool tess = method == "tess";
     const Scene::ClipBuffers* clip = nullptr;
     for (const auto& b : s.clip)
         if (b.n == param) clip = &b;
-    const std::string label = method + " " + std::to_string(param) + " " + scenario;
+    const std::string label = method + (stream ? stream->pbo ? " pbo " : " direct " : " ") + std::to_string(param) + " " + scenario;
     const float aspect = float(t.width) / float(t.height);
     const double dt = 1.0 / 30.0;
     const bool loop = o.loopSeconds > 0;
@@ -874,8 +1078,17 @@ RunResult run(const Scene& s, const Gpu& g, const Options& o, const std::string&
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
         if (g.pushGroup) g.pushGroup(kDebugSourceApplication, 1, -1, label.c_str());
         if (g.timer) glBeginQuery(kTimeElapsed, g.qTime);
+        StreamFrame upd;
+        std::int64_t updNs = 0;
+        if (stream) {
+            const std::int64_t u0 = nowNs();
+            upd = updateStream(*stream, s, cam);
+            updNs = nowNs() - u0;
+            if (!upd.ok) r.ok = false;
+        }
         if (g.prims) glBeginQuery(kPrimitivesGenerated, g.qPrims);
         if (tess) drawTess(s, s.tessProg, param, cam);
+        else if (stream) drawClip(s, s.streamProg, *clip, cam, stream);
         else drawClip(s, s.clipProg, *clip, cam);
         if (g.prims) glEndQuery(kPrimitivesGenerated);
         if (g.timer) glEndQuery(kTimeElapsed);
@@ -887,6 +1100,10 @@ RunResult run(const Scene& s, const Gpu& g, const Options& o, const std::string&
         if (f < o.warmup && !loop) continue;
         r.cpuMs.push_back(toMs(t1 - t0));
         r.frameMs.push_back(toMs(t2 - t0));
+        if (stream) {
+            r.updMs.push_back(toMs(updNs));
+            r.updKb.push_back(double(upd.bytes) / 1024.0);
+        }
         if (g.timer) {
             GLuint64 ns = 0;
             g.getQueryUi64(g.qTime, GL_QUERY_RESULT, &ns);
@@ -999,7 +1216,7 @@ struct ErrorStats {
 
 ErrorStats measureError(const Scene& s, const Options& o, bool tess, int param, const Scene::ClipBuffers* clip,
                         const std::string& scenario, const Target& t, const std::vector<float>& heights,
-                        const std::vector<std::vector<float>>& refs) {
+                        const std::vector<std::vector<float>>& refs, Stream* stream) {
     ErrorStats e;
     if (refs.empty()) return e;
     std::vector<double> rel;
@@ -1007,8 +1224,10 @@ ErrorStats measureError(const Scene& s, const Options& o, bool tess, int param, 
     const float aspect = float(t.width) / float(t.height);
     for (int i = 0; i < o.errorFrames; ++i) {
         const Camera cam = cameraAt(scenario, errorFrame(o, i) / 30.0, heights, s.dem, o, aspect);
+        if (stream) updateStream(*stream, s, cam);
         const std::vector<float> d = distances(t, [&] {
             if (tess) drawTess(s, s.tessErrProg, param, cam);
+            else if (stream) drawClip(s, s.streamErrProg, *clip, cam, stream);
             else drawClip(s, s.clipErrProg, *clip, cam);
         });
         const std::vector<float>& ref = refs[std::size_t(i)];
@@ -1025,6 +1244,56 @@ ErrorStats measureError(const Scene& s, const Options& o, bool tess, int param, 
     e.p95Pct = 100.0 * percentile(rel, 0.95);
     e.silPct = 100.0 * double(sil) / double(pixels);
     return e;
+}
+
+// --- self-check: does streaming give the clip picture? ------------------------------------
+
+// Streams along a path for 3 s (frame by frame, so the partial updates run), then draws the
+// last frame with stream and with clip and compares the distance per pixel. They agree up to
+// filtering precision (exactly on Mesa llvmpipe; about 1 % of the pixels by > 0.5 % on NVIDIA,
+// where clip's trilinear blend is quantized and grazing views magnify it). A texel off in a
+// window shows on about half the pixels: 5 % or more marks the stream runs invalid.
+bool checkStream(const Scene& s, const Options& o, bool pbo, const std::vector<float>& heights) {
+    Target t;
+    if (!t.init(640, 512)) return false;
+    const Scene::ClipBuffers& clip = s.clip.front();
+    Stream st = makeStream(clip.n, s.viewDist, pbo);
+    bool ok = true;
+    for (const char* scenario : {"drive", "fly"}) {
+        Camera cam;
+        std::size_t bytes = 0;
+        for (int f = 0; f <= 90; ++f) {
+            cam = cameraAt(scenario, f / 30.0, heights, s.dem, o, 640.0f / 512.0f);
+            const StreamFrame u = updateStream(st, s, cam);
+            if (f > 0) bytes += u.bytes;
+            ok = ok && u.ok;
+        }
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, s.height);
+        const std::vector<float> a = distances(t, [&] { drawClip(s, s.clipErrProg, clip, cam); });
+        const std::vector<float> b = distances(t, [&] { drawClip(s, s.streamErrProg, clip, cam, &st); });
+        std::size_t differ = 0, sil = 0;
+        double worst = 0;
+        for (std::size_t p = 0; p < a.size(); ++p) {
+            if ((a[p] < 0) != (b[p] < 0)) {
+                ++sil;
+            } else if (a[p] > 0) {
+                const double rel = std::fabs(double(b[p]) - a[p]) / a[p];
+                differ += rel > 0.005;
+                worst = std::max(worst, rel);
+            }
+        }
+        const double pct = 100.0 * double(differ) / double(a.size()), silPct = 100.0 * double(sil) / double(a.size());
+        std::printf("check stream %s %d %s: %.1f kB/frame over 3 s; distance differs from clip by > 0.5 %% on %.2f %% "
+                    "of the pixels (max %.2f %%), sky/terrain on %.2f %%, GL error 0x%04x\n",
+                    pbo ? "pbo" : "direct", clip.n, scenario, double(bytes) / 1024.0 / 90.0, pct, 100.0 * worst, silPct,
+                    unsigned(glGetError()));
+        ok = ok && pct < 5.0 && silPct < 5.0;
+    }
+    if (!ok) std::printf("  -> stream %s runs are invalid: the streamed heights don't match\n", pbo ? "pbo" : "direct");
+    destroyStream(st);
+    t.destroy();
+    return ok;
 }
 
 }  // namespace
@@ -1083,6 +1352,7 @@ int main(int argc, char** argv) {
     s.viewDist = o.viewDist;
     const bool wantTess = listed(o.methods, "tess");
     const bool wantClip = listed(o.methods, "clip");
+    const bool wantStream = listed(o.methods, "stream");
     const bool wantError = o.errorFrames > 0 && listed(o.resolutions, "full") && o.loopSeconds <= 0;
     if (wantTess && !tessHeader.empty()) {
         s.tessProg = link(tessHeader, {{GL_VERTEX_SHADER, kTessVs}, {kTessControlShader, kTessTcs},
@@ -1103,13 +1373,23 @@ int main(int argc, char** argv) {
     }
     if (wantClip) {
         s.clipProg = link(clipHeader, {{GL_VERTEX_SHADER, kClipVs}, {GL_FRAGMENT_SHADER, kFs}});
-        for (int n : o.clipN) s.clip.push_back(makeClipBuffers(n));
         if (!s.clipProg) std::puts("clipmap program failed: clip runs skipped");
     }
-    if (wantError) {  // the reference draws with the clipmap programme
+    if (wantClip || wantStream)
+        for (int n : o.clipN) s.clip.push_back(makeClipBuffers(n));
+    if (wantError || wantStream) {  // the reference and the stream check draw with the clipmap program
         s.clipErrProg = link(clipHeader + "#define ERROR_PASS\n", {{GL_VERTEX_SHADER, kClipVs}, {GL_FRAGMENT_SHADER, kFs}});
-        s.refTile = makeClipBuffers(kRefTile);
-        if (!s.clipErrProg) std::puts("error programme failed: no error measured");
+        if (!s.clipErrProg) std::puts("error program failed: no error measured");
+    }
+    if (wantError) s.refTile = makeClipBuffers(kRefTile);
+    if (wantStream) {
+        const std::string h = clipHeader + "#define STREAM\n";
+        s.streamProg = link(h, {{GL_VERTEX_SHADER, kClipVs}, {GL_FRAGMENT_SHADER, kFs}});
+        s.streamErrProg = link(h + "#define ERROR_PASS\n", {{GL_VERTEX_SHADER, kClipVs}, {GL_FRAGMENT_SHADER, kFs}});
+        if (!s.streamProg || !s.streamErrProg || !s.clipErrProg) {
+            std::puts("stream program failed: stream runs skipped");
+            s.streamProg = 0;
+        }
     }
     glGenVertexArrays(1, &s.vao);
     glBindVertexArray(s.vao);
@@ -1141,26 +1421,31 @@ int main(int argc, char** argv) {
     if (csv)
         std::fprintf(csv, "terrain,method,param,scenario,width,height,frames,triangles_median,frame_ms_median,"
                           "frame_ms_p95,frame_ms_max,cpu_ms_median,gpu_ms_median,err_mean_pct,err_p95_pct,"
-                          "silhouette_pct\n");
+                          "silhouette_pct,upload,upload_kb_mean,upload_ms_median,upload_ms_max\n");
     std::printf("view distance %.0f m, camera path radius %.0f m\n", o.viewDist, pathRadius(o));
 
-    bool allOk = true, stop = false;
+    bool allOk = true, stop = false, streamChecked = false;
     for (const std::string& terrain : terrains) {
         std::printf("\nterrain %s: height field %dx%d at 1 m ... ", terrain.c_str(), o.dem, o.dem);
         std::fflush(stdout);
         const std::int64_t tGen = nowNs();
         const std::vector<float> heights = makeHeights(o.dem, terrain);
         if (s.height) glDeleteTextures(1, &s.height);
-        s.height = heightTexture(heights, o.dem);
-        if (s.clipErrProg) tileRanges(s, heights);
+        s.height = heightTexture(heights, o.dem, s.streamProg ? &s.mips : nullptr);
+        if (wantError && s.clipErrProg) tileRanges(s, heights);
         std::printf("%.1f s\n", toMs(nowNs() - tGen) / 1000.0);
         if (&terrain == &terrains.front()) {
             if (s.tessProg) checkMethod(s, g, o, true, heights);
             if (s.clipProg) checkMethod(s, g, o, false, heights);
         }
-        std::printf("%-5s %5s %-6s %-5s %11s %10s %10s %10s %9s %9s %8s %8s %6s\n", "meth", "param", "scen", "res",
-                    "triangles", "frame med", "frame p95", "frame max", "cpu med", "gpu med", "err avg%", "err p95%",
-                    "sil%");
+        if (s.streamProg && !streamChecked && terrain != "flat") {  // on flat ground any heights match
+            for (const char* mode : {"pbo", "direct"})
+                if (listed(o.upload, mode)) checkStream(s, o, std::string(mode) == "pbo", heights);
+            streamChecked = true;
+        }
+        std::printf("%-13s %5s %-6s %-5s %11s %10s %10s %10s %9s %9s %8s %8s %6s %8s %8s %8s\n", "method", "param",
+                    "scen", "res", "triangles", "frame med", "frame p95", "frame max", "cpu med", "gpu med", "err avg%",
+                    "err p95%", "sil%", "upd med", "upd max", "kB/frame");
         for (const Res& res : resolutions) {
             Target t;
             if (!t.init(res.w, res.h)) {
@@ -1172,47 +1457,65 @@ int main(int argc, char** argv) {
                 glActiveTexture(GL_TEXTURE0);  // creating a render target rebinds unit 0
                 glBindTexture(GL_TEXTURE_2D, s.height);
                 std::vector<std::vector<float>> refs;  // reference distances per error frame
-                if (full && s.clipErrProg)
+                if (full && wantError && s.clipErrProg)
                     for (int i = 0; i < o.errorFrames; ++i) {
                         const Camera cam = cameraAt(sc, errorFrame(o, i) / 30.0, heights, s.dem, o,
                                                     float(t.width) / float(t.height));
                         refs.push_back(distances(t, [&] { drawReference(s, cam); }));
                     }
-                for (const char* method : {"tess", "clip"}) {
+                const std::pair<const char*, const char*> kinds[] = {
+                    {"tess", ""}, {"clip", ""}, {"stream", "pbo"}, {"stream", "direct"}};
+                for (const auto& [method, upload] : kinds) {
                     const bool tess = std::string(method) == "tess";
-                    if (!listed(o.methods, method) || (tess ? !s.tessProg : !s.clipProg)) continue;
+                    const bool streamed = std::string(method) == "stream";
+                    const GLuint prog = tess ? s.tessProg : streamed ? s.streamProg : s.clipProg;
+                    if (!listed(o.methods, method) || !prog || (streamed && !listed(o.upload, upload))) continue;
+                    const std::string name = streamed ? std::string(method) + " " + upload : method;
                     for (int param : tess ? o.tessK : o.clipN) {
                         std::string dump;
                         if (!o.dumpDir.empty() && full)
-                            dump = o.dumpDir + "/" + terrain + "_" + method + "_" + std::to_string(param) + "_" + sc + ".ppm";
-                        const RunResult r = run(s, g, o, method, param, sc, t, heights, dump);
+                            dump = o.dumpDir + "/" + terrain + "_" + method + (streamed ? std::string("-") + upload : "") +
+                                   "_" + std::to_string(param) + "_" + sc + ".ppm";
+                        Stream stream;
+                        if (streamed) stream = makeStream(param, s.viewDist, std::string(upload) == "pbo");
+                        const RunResult r = run(s, g, o, method, param, sc, t, heights, dump, streamed ? &stream : nullptr);
                         allOk = allOk && r.ok;
                         const Scene::ClipBuffers* clip = nullptr;
                         for (const auto& b : s.clip)
                             if (b.n == param) clip = &b;
-                        const ErrorStats e = (tess ? s.tessErrProg : s.clipErrProg)
-                                                 ? measureError(s, o, tess, param, clip, sc, t, heights, refs)
+                        const ErrorStats e = (tess ? s.tessErrProg : streamed ? s.streamErrProg : s.clipErrProg)
+                                                 ? measureError(s, o, tess, param, clip, sc, t, heights, refs,
+                                                                streamed ? &stream : nullptr)
                                                  : ErrorStats{};
+                        if (streamed) destroyStream(stream);
                         const double tri = percentile(r.triangles, 0.5);
-                        char gpu[32] = "-", err[3][32] = {"-", "-", "-"};
+                        char gpu[32] = "-", err[3][32] = {"-", "-", "-"}, upd[3][32] = {"-", "-", "-"};
+                        if (streamed) {
+                            double kb = 0;
+                            for (double v : r.updKb) kb += v;
+                            std::snprintf(upd[0], sizeof upd[0], "%.3f", percentile(r.updMs, 0.5));
+                            std::snprintf(upd[1], sizeof upd[1], "%.3f", percentile(r.updMs, 1.0));
+                            std::snprintf(upd[2], sizeof upd[2], "%.1f", r.updKb.empty() ? 0.0 : kb / double(r.updKb.size()));
+                        }
                         if (!r.gpuMs.empty()) std::snprintf(gpu, sizeof gpu, "%.3f", percentile(r.gpuMs, 0.5));
                         if (e.measured) {
                             std::snprintf(err[0], sizeof err[0], "%.3f", e.meanPct);
                             std::snprintf(err[1], sizeof err[1], "%.3f", e.p95Pct);
                             std::snprintf(err[2], sizeof err[2], "%.3f", e.silPct);
                         }
-                        std::printf("%-5s %5d %-6s %-5s %11.0f %10.3f %10.3f %10.3f %9.3f %9s %8s %8s %6s\n", method,
-                                    param, sc.c_str(), res.name, tri, percentile(r.frameMs, 0.5),
+                        std::printf("%-13s %5d %-6s %-5s %11.0f %10.3f %10.3f %10.3f %9.3f %9s %8s %8s %6s %8s %8s %8s\n",
+                                    name.c_str(), param, sc.c_str(), res.name, tri, percentile(r.frameMs, 0.5),
                                     percentile(r.frameMs, 0.95), percentile(r.frameMs, 1.0), percentile(r.cpuMs, 0.5),
-                                    gpu, err[0], err[1], err[2]);
+                                    gpu, err[0], err[1], err[2], upd[0], upd[1], upd[2]);
                         std::fflush(stdout);
                         if (csv)
-                            std::fprintf(csv, "%s,%s,%d,%s,%d,%d,%zu,%.0f,%.4f,%.4f,%.4f,%.4f,%s,%s,%s,%s\n",
+                            std::fprintf(csv, "%s,%s,%d,%s,%d,%d,%zu,%.0f,%.4f,%.4f,%.4f,%.4f,%s,%s,%s,%s,%s,%s,%s,%s\n",
                                          terrain.c_str(), method, param, sc.c_str(), res.w, res.h, r.frameMs.size(), tri,
                                          percentile(r.frameMs, 0.5), percentile(r.frameMs, 0.95),
                                          percentile(r.frameMs, 1.0), percentile(r.cpuMs, 0.5),
                                          r.gpuMs.empty() ? "" : gpu, e.measured ? err[0] : "", e.measured ? err[1] : "",
-                                         e.measured ? err[2] : "");
+                                         e.measured ? err[2] : "", upload, streamed ? upd[2] : "",
+                                         streamed ? upd[0] : "", streamed ? upd[1] : "");
                         if (o.loopSeconds > 0) stop = true;  // --loop: only the first combination
                         if (stop) break;
                     }

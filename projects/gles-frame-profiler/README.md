@@ -2,11 +2,11 @@
 
 CPU + GPU frame profiling for GLES 3 / EGL applications on Linux. Its job is to show where frame time goes: CPU work, GPU passes, or waiting on sync. It complements the GPU vendor's profiler (e.g. PVRTune on PowerVR), which answers why a pass is slow. So far it holds two tools:
 - **`gles_probe`** shows what a driver offers for in-app GPU timing and what hardware tessellation costs.
-- **`terrain_bench`** compares hardware tessellation with geometry clipmaps for terrain.
+- **`terrain_bench`** compares hardware tessellation with geometry clipmaps for terrain, and measures what streaming the clipmap levels costs.
 
 The profiling library follows once the probe has run on the target.
 
-**Owner:** swdevos · **Status:** tools tested on the host (NVIDIA, Mesa llvmpipe) and in the container against a stand-in board, not yet on a real board · **Version:** 0.1.0 (C++17) · **License:** MIT (repo root)
+**Owner:** swdevos · **Status:** tools tested on the host (NVIDIA, Mesa llvmpipe) and in the container against a stand-in board, not yet on a real board · **Version:** 0.2.0 (C++17) · **License:** MIT (repo root)
 
 ## gles_probe
 
@@ -36,6 +36,7 @@ Renders the same procedural height field with both methods, off-screen at 640×5
 
 - **`tess K`:** patches of 64 m. Edge level = K × edge length / distance (1–64). Patches beyond the view distance are dropped.
 - **`clip n`:** n × n cells per level, finest cell 1 m, levels doubling until they reach the view distance. Vertices blend into the coarser level towards each ring's outer edge, so there are no cracks.
+- **`stream n`:** `clip n`, but each level reads its heights from a texture of its own, (n+4)² texels, that follows the camera (toroidal: texel x at x mod (n+4), `GL_REPEAT`). Per frame only the columns and rows that came into a level's window are uploaded, from the CPU copy of the mip chain: through a pixel unpack buffer (`--upload pbo`, a ring of 3, orphaned on map) or straight from client memory (`--upload direct`). The picture is the same as `clip`; the difference is the update cost (CPU time and kB per frame, inside frame and GPU time). Reading from disk or decompressing is not modelled.
 - **Camera paths:** `drive` (1.5 m above the ground, 100 km/h) and `fly` (300 m, 100 m/s), both on a circle around the centre, 1.5 km radius or less so the view stays on the height field (996 m at the default view distance of 3 km).
 - **Terrains (`--terrain`):** both LOD rules look only at the distance, so the triangle count hardly depends on the terrain. The terrain decides the error and the overdraw.
   - `hills` (default): 11 octaves of value noise, 0–400 m.
@@ -44,7 +45,7 @@ Renders the same procedural height field with both methods, off-screen at 640×5
   - `terraces`: the hills in 25 m steps with cliffs a few metres wide, the detail a distance-based LOD drops first.
   - `fins`: 26 radial walls, 80 m high, across both paths. High depth complexity: `tess` draws its patches in a fixed row order (partly back to front), `clip` from fine to coarse (front to back). In `fly`, no setting keeps the far fins.
 
-First a check per method: one `fly` frame drawn with the usual face culling, with the other side culled, and without culling, and the share of pixels showing terrain for each. If the driver flips the winding of tessellated triangles, tess switches to `glFrontFace(GL_CCW)`. No terrain at all marks that method's runs as invalid.
+First a check per method: one `fly` frame drawn with the usual face culling, with the other side culled, and without culling, and the share of pixels showing terrain for each. If the driver flips the winding of tessellated triangles, tess switches to `glFrontFace(GL_CCW)`. No terrain at all marks that method's runs as invalid. For `stream`, on the first terrain that isn't `flat`: stream 3 s of each path frame by frame, then compare the last frame against `clip` per pixel. They match exactly on Mesa llvmpipe, and on about 99 % of the pixels on NVIDIA (filtering precision). 5 % or more of the pixels off marks the stream runs as invalid; one texel off shows on about half of them.
 
 Each frame is rendered on its own (`glFinish` before it). The CSV and the table give:
 - triangles per frame (`GL_PRIMITIVES_GENERATED`)
@@ -52,11 +53,13 @@ Each frame is rendered on its own (`glFinish` before it). The CSV and the table 
 - CPU submit time
 - GPU time from timer queries, where available
 - error at 640×512, from `--error-frames` frames per run (default 4, not timed): the distance to the surface per pixel against a reference of 1 m triangles from mip 0, within 95 % of the view distance. Relative error mean and p95 over pixels where both show terrain, plus `sil%`, the share of pixels where only one of them does
+- `stream` only: update CPU time median and max (`upd med`, `upd max`), and kB uploaded per frame
 
-Compare the methods at equal triangle count. Equal triangles don't mean equal quality: compare the error, and the frames that `--dump-dir` writes (PPM, one per terrain/method/parameter/path). Texture streaming for terrain larger than GPU memory is not modelled: both methods read the same texture.
+Compare the methods at equal triangle count. Equal triangles don't mean equal quality: compare the error, and the frames that `--dump-dir` writes (PPM, one per terrain/method/parameter/path). `tess` and `clip` read the whole height field from one texture; only `stream` updates levels while moving.
 
 ```sh
-terrain_bench [--methods tess,clip] [--scenarios drive,fly] [--res full|full,tiny]
+terrain_bench [--methods tess,clip,stream] [--upload pbo|direct|pbo,direct]
+              [--scenarios drive,fly] [--res full|full,tiny]
               [--terrain hills,flat,ridges,terraces,fins|all]
               [--tess-k 4,8,16,32,64] [--clip-n 32,64,128,256] [--dem 8192] [--view-dist 3000]
               [--speed-kmh 100] [--warmup 30] [--frames 300] [--error-frames 4] [--csv FILE]
@@ -155,7 +158,7 @@ python3 tools/plot_bench.py results/<date-time>/bench.csv
 3. Runs the probe, then the full benchmark on all terrains (`--terrain all`; tens of minutes).
 4. Fetches into `results/<date-time>/`: `board.txt`, `probe.txt`, `bench.txt`, `bench.csv` and the frame dumps (about 1 MB each).
 
-`plot_bench.py` writes `bench.png`: one row per terrain: frame time (and GPU time) against triangles per path and resolution, then the error p95 per path.
+`plot_bench.py` writes `bench.png`: one row per terrain: frame time (and GPU time) against triangles per path and resolution, then the error p95 per path, then the stream update time per path.
 
 For steady numbers, stop the board's compositor while measuring, if it runs one (`tools/board_ssh.sh systemctl stop weston`).
 

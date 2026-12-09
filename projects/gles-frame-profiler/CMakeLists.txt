@@ -1,6 +1,6 @@
 # gles-frame-profiler — in-app CPU + GPU frame profiling for GLES 3 / EGL apps on Linux.
 # Tools: gles_probe (what the driver offers for GPU timing, tessellation cost) and
-# terrain_bench (hardware tessellation vs. geometry clipmaps for terrain).
+# terrain_bench (hardware tessellation vs. geometry clipmaps for terrain, plus streamed clipmaps).
 #
 # Host:    cmake --preset dev && cmake --build --preset dev && ctest --preset dev
 # Target:  source the SDK's environment-setup-* script, then
@@ -8,7 +8,7 @@
 cmake_minimum_required(VERSION 3.21)
 
 project(gles_frame_profiler
-    VERSION 0.1.0
+    VERSION 0.2.0
     DESCRIPTION "In-app CPU + GPU frame profiling for GLES 3 / EGL on Linux"
     LANGUAGES CXX)
 
